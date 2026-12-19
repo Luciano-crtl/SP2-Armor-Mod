@@ -158,6 +158,7 @@ namespace ArmorFragments
         internal static ConfigEntry<float> MaxDeflection;
         internal static ConfigEntry<int> MaxPlates;
         internal static ConfigEntry<bool> SimShellExplosive;
+        internal static ConfigEntry<float> TestYaw;
         internal static ConfigEntry<float> SimpleFragmentArea;
         internal static ConfigEntry<int> MaxPartsPerFragment;
         internal static ConfigEntry<float> SpreadBaseAngle;
@@ -184,7 +185,6 @@ namespace ArmorFragments
         internal static ConfigEntry<float> CookOffTNTEfficiency;
         internal static ConfigEntry<float> CookOffWreckKPa;
         internal static ConfigEntry<float> CookOffDamageKPa;
-        internal static ConfigEntry<float> CookOffArmorHalvingMm;
         internal static ConfigEntry<float> BlastStrength;
         internal static ConfigEntry<string> BlastType;
         internal static ConfigEntry<float> MaxBlastLb;
@@ -235,6 +235,7 @@ namespace ArmorFragments
 
         private void Update()
         {
+            FrameWatch.Tick();
             if (attachMenuAt > 0f && UnityEngine.Time.unscaledTime >= attachMenuAt)
             {
                 attachMenuAt = -1f;
@@ -686,11 +687,8 @@ namespace ArmorFragments
                     new AcceptableValueRange<float>(10f, 3000f)));
             ArmorResistance = Config.Bind("Energy", "ArmorResistance", 600f,
                 new ConfigDescription(
-                    "How much energy armor takes, in joules per mm of thickness crossed per cm2 of shell area. " +
-                    "Opening a plug of steel only needs about 40, but real shells lose most of their energy to " +
-                    "deformation and heat, so about 600 matches real penetration (a 40 mm shell at 1000 m/s " +
-                    "goes through roughly 50-60 mm of steel). The shell is blocked if its energy is lower than " +
-                    "resistance x thickness (divided by cos of the angle) x shell area.",
+                    "How much energy armor takes from a FRAGMENT, in joules per mm of thickness crossed per cm2 of its area " +
+                    "(times the fragment armor factor). Shells go by the de Marre formula instead (EnergyModel).",
                     new AcceptableValueRange<float>(0.1f, 2000f)));
             RicochetFriction = Config.Bind("Energy", "RicochetFriction", 0.2f,
                 new ConfigDescription("Share of the sliding energy a shell loses in a ricochet (it keeps sin^2 of the angle, minus this).",
@@ -865,7 +863,7 @@ namespace ArmorFragments
                     new AcceptableValueRange<int>(1, 20)));
             FragmentArmorFactor = Config.Bind("Energy", "FragmentArmorFactor", 1f,
                 new ConfigDescription(
-                    "A fragment that meets armor pays what a shell would (ArmorResistance x thickness x its own cross-section) " +
+                    "Fragments go through armor by de Marre, as a ragged piece of steel of their mass and width (PartPhysics.FragmentLimitMm); the plate counts as its thickness " +
                     "times this. Above 1 armor stops fragments sooner; below 1 they get through more easily.",
                     new AcceptableValueRange<float>(0.05f, 20f)));
             DefaultShellBrittleness = Config.Bind("Energy", "DefaultShellBrittleness", 50f,
@@ -891,11 +889,15 @@ namespace ArmorFragments
                     "Most plates one armor-piercing shell may be resolved against (it flies on after each plate it " +
                     "goes through, so spaced armor counts plate by plate).",
                     new AcceptableValueRange<int>(1, 10)));
-            SimShellFuse = Config.Bind("Simulation", "SimulatedShellFuse", false,
+            SimShellFuse =Config.Bind("Simulation", "SimulatedShellFuse", false,
                 "Simulated explosive shell: on = it has a fuse (APHE: goes through armor and bursts inside), off = no fuse (HE: bursts on the first thing it touches).");
             SimShellFuseDistance = Config.Bind("Simulation", "SimulatedShellFuseDistance", 0.5f,
                 new ConfigDescription("Fuse of the simulated explosive shell: meters after the first impact at which it bursts.",
                     new AcceptableValueRange<float>(0.1f, 10f)));
+            TestYaw = Config.Bind("Simulation", "TestPenetratorYaw", 0f,
+                new ConfigDescription("A test: every shell of a mod cannon (and the simulated shot) reaches its first plate with its axis turned this " +
+                                      "many degrees from its path, so it strikes wider than it is (ShellInfo.YawDeg). 0 = straight, as in normal play.",
+                    new AcceptableValueRange<float>(0f, 90f)));
             SimShellExplosive = Config.Bind("Simulation", "SimulatedShellExplosive", false,
                 "Simulated shell: off = armor-piercing (goes through plates and flies on), on = explosive (breaks up on the plate). " +
                 "A real cannon uses its own 'Projectile Type' (Basic = armor-piercing, Explosive).");
@@ -1001,20 +1003,14 @@ namespace ArmorFragments
                     new AcceptableValueRange<float>(0.1f, 100f)));
             CookOffWreckKPa = Config.Bind("AmmoRacks", "CookOffWreckKPa", 1000f,
                 new ConfigDescription(
-                    "Blast overpressure (kPa) that wrecks a damage module or rack (its whole health; twice that at most, " +
+                    "Blast overpressure (kPa) of a cook-off or an explosive shell that wrecks a damage module or rack (its whole health; twice that at most, " +
                     "closer in). 1000 kPa = 145 psi.",
                     new AcceptableValueRange<float>(10f, 100000f)));
             CookOffDamageKPa = Config.Bind("AmmoRacks", "CookOffDamageKPa", 200f,
                 new ConfigDescription(
-                    "Blast overpressure (kPa) below which the cook-off does no damage; between this and CookOffWreckKPa the " +
+                    "Blast overpressure (kPa) below which a cook-off or an explosive shell does no damage; between this and CookOffWreckKPa the " +
                     "damage grows with the log of the pressure. 200 kPa = 29 psi.",
                     new AcceptableValueRange<float>(1f, 100000f)));
-            CookOffArmorHalvingMm = Config.Bind("AmmoRacks", "CookOffArmorHalvingMm", 10f,
-                new ConfigDescription(
-                    "Armor between a cook-off and a part shields it: every this many mm of effective armor on the line " +
-                    "(thickness / cos of the angle) halves the blast's pressure. At 10: a 20 mm plate leaves a quarter, " +
-                    "64 mm about 1%.",
-                    new AcceptableValueRange<float>(0.1f, 1000f)));
             BlastStrength = Config.Bind("AmmoRacks", "BlastStrength", 1f,
                 new ConfigDescription(
                     "Multiplies each round's explosive equivalent (at 1: a 50 mm round at 835 m/s is about 0.58 lb, so " +
@@ -1058,10 +1054,9 @@ namespace ArmorFragments
                 FillerHE, FillerAPHE, GurneySpeed, DetonationSidewaysBias, DefaultFuse,
                 FragmentArmorFactor, DefaultShellBrittleness, DamageMapsWeakenArmor,
                 SimpleFragmentArea, MaxPartsPerFragment, SpreadBaseAngle, AxisTilt, SpreadAnisotropy,
-                MaxDeflection, MaxPlates, MaxRicochets, ArmorRicochetAngle, ArmorRicochetMultiplier,
-                FragmentRicochetAngle, FragmentRicochetMultiplier,
+                MaxDeflection, MaxPlates, MaxRicochets, ArmorRicochetAngle, ArmorRicochetMultiplier,                FragmentRicochetAngle, FragmentRicochetMultiplier,
                 AmmoRacksEnabled, CaseDiameterRatio, CaseLitresPerMJ, RoundSpacingPercent,
-                CookOffEnergyKJ, CookOffDirectHit, CookOffBurnSeconds, CookOffTNTEfficiency, CookOffWreckKPa, CookOffDamageKPa, CookOffArmorHalvingMm,
+                CookOffEnergyKJ, CookOffDirectHit, CookOffBurnSeconds, CookOffTNTEfficiency, CookOffWreckKPa, CookOffDamageKPa,
                 BlastStrength, BlastType, MaxBlastLb, BlastVisualPercent,
                 CrewEnabled, CrewSwitchSeconds);
 

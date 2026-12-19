@@ -57,8 +57,7 @@ namespace ArmorFragments.UI
         private static string builtForName;               // the name our rows were built from
         private static bool applying;                     // true while WE are changing the name
         private static bool rebuildPending;
-        private static bool builtExplosive;               // was the cannon's Projectile Type 'Explosive' when the rows were made?
-        private static bool builtCannonRows;              // ... and did the rows include the cannon's ammunition ones?
+        private static bool builtCannonRows;              // did the rows include the cannon's shell ones?
 
         // Armor faces: the face being edited (BlockFace) with "Per face" on, or AllFaces with it off (every face at
         // once); shown on the block by FaceHighlight.
@@ -143,12 +142,16 @@ namespace ArmorFragments.UI
             builtForName = null;
             applying = false;
             rebuildPending = false;
-            builtExplosive = false;
             builtCannonRows = false;
             builtIsCutter = false;
             builtCutArmor = null;
             SelectedFace = AllFaces;
             liveBlocks.Clear();
+
+            // The ammo rack rows sit in the game's own Cannon section, not in ours.
+            if (cannonRows != null && cannonRows.gameObject != null) cannonRows.Destroy();
+            cannonRows = null;
+            shellBuilt = false;
 
             if (section != null) section.Destroy();
         }
@@ -208,6 +211,7 @@ namespace ArmorFragments.UI
         // click handler, because rebuilding destroys the very control being clicked.
         public static void Tick()
         {
+            ShellPanel.Tick(container != null && container.Visible && part != null);
             RefreshLiveRows();
             if (!rebuildPending)
             {
@@ -231,9 +235,27 @@ namespace ArmorFragments.UI
             }
         }
 
-        // The cannon's Projectile Type (Basic / Explosive) is the game's own control, which we do not hear from.
-        // So we look at it a few times a second: if it changed, the ammunition rows change (an explosive shell
-        // has a fuse and a filler, a solid one has neither), and the filler goes back to the new kind's default.
+        // The cannon's Projectile Style and Caliber are the game's own controls, which we do not hear from, and the shell's design
+        // follows them (a ball has no length or caps; the caliber sets the mass). So we look at them a few times a second.
+        private static string builtCannonSignature;
+
+        private static string GameShellSignature()
+        {
+            CannonData data = SelectedCannon();
+            return data == null ? "" : data.AmmoStyle + "|" + data.CaliberInMilimeters.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static CannonData SelectedCannon()
+        {
+            if (part == null || part.Part == null) return null;
+            foreach (PartModifierData modifier in part.Part.Modifiers)
+            {
+                CannonData data = modifier as CannonData;
+                if (data != null) return data;
+            }
+            return null;
+        }
+
         private static void PollProjectileType()
         {
             if (!builtCannonRows || part == null || container == null || !container.Visible) return;
@@ -242,21 +264,36 @@ namespace ArmorFragments.UI
 
             try
             {
-                if (IsExplosive() == builtExplosive) return;
-
-                PartTags tags = TagCodec.ParseCopy(part.Part.Name);
-                if (tags.Cannon != null)
-                {
-                    tags.Cannon.FillerPercent = null;   // the default of the new kind
-                    Commit(tags, false);
-                }
-                rebuildPending = true;
+                if (GameShellSignature() != builtCannonSignature) rebuildPending = true;
             }
             catch (Exception e)
             {
                 builtCannonRows = false;   // do not try again until the rows are rebuilt
-                ArmorFragmentsPlugin.Log.LogWarning("Couldn't read the cannon's Projectile Type: " + e.Message);
+                ArmorFragmentsPlugin.Log.LogWarning("Couldn't read the cannon's shell settings: " + e.Message);
             }
+        }
+
+        // A mod cannon's Projectile Type follows its filler, on it and on its symmetric partners.
+        private static void SyncGameTypes(PartScript cannonPart)
+        {
+            if (cannonPart == null || cannonPart.Part == null) return;
+            List<PartData> parts = new List<PartData> { cannonPart.Part };
+            try
+            {
+                if (cannonPart.Part.SymmetryId != 0 && cannonPart.Aircraft != null && cannonPart.Aircraft.Aircraft != null)
+                    foreach (PartData other in cannonPart.Aircraft.Aircraft.Assembly.GetSymmetricParts(cannonPart.Part))
+                        if (other != null && !parts.Contains(other)) parts.Add(other);
+            }
+            catch (Exception)
+            {
+                // just this one
+            }
+            foreach (PartData data in parts)
+                foreach (PartModifierData modifier in data.Modifiers)
+                {
+                    CannonData cannon = modifier as CannonData;
+                    if (cannon != null) ShellDesign.SyncGameType(cannon);
+                }
         }
 
         // A hole cutter can be moved into or out of armor while selected: the hole wall armor option comes and goes.
@@ -316,7 +353,50 @@ namespace ArmorFragments.UI
             }
         }
 
+        // The rows built into the game's own Cannon section (the ammo racks, under Minimum Firing Delay).
+        private static Widget cannonRows;
+        private static bool shellBuilt;   // the Shell panel got this part's rows
+
         private static void Rebuild()
+        {
+            shellBuilt = false;
+            if (cannonRows != null)
+            {
+                try
+                {
+                    if (cannonRows.gameObject != null) cannonRows.Destroy();
+                }
+                catch (Exception)
+                {
+                    // already gone with the panel
+                }
+                cannonRows = null;
+            }
+            try
+            {
+                RebuildRows();
+            }
+            finally
+            {
+                if (!shellBuilt) ShellPanel.Clear();   // the game's shell controls go back to the Cannon section
+            }
+        }
+
+        // A list in the game's Cannon section, right after Minimum Firing Delay (null if that control isn't there).
+        private static PanelBuilder CannonSectionRows()
+        {
+            Widget delay = ShellPanel.GameControl("_firingDelay");
+            if (delay == null || delay.Parent == null) return null;
+            Widget parent = delay.Parent;
+            cannonRows = parent.Context.CreateWidget(new System.Xml.Linq.XElement("VerticalLayout",
+                new System.Xml.Linq.XAttribute("class", "vertical-layout"),
+                new System.Xml.Linq.XAttribute("padding", "0"),
+                new System.Xml.Linq.XAttribute("spacing", "@Spacing")), parent, parent.Stylesheet);
+            cannonRows.SetIndex(delay.Index + 1);
+            return new PanelBuilder(cannonRows);
+        }
+
+        private static void RebuildRows()
         {
             builtCannonRows = false;
             if (container == null) return;   // the designer was closed
@@ -366,7 +446,8 @@ namespace ArmorFragments.UI
 
             builtForName = part.Part.Name;
             PanelBuilder builder = new PanelBuilder(container);
-            builder.Header("Armor Fragments");
+            // A cannon starts with its Mod cannon switch, with no header above it; its sections (Ammunition, Mouse aim) come in when it is on.
+            if (!canCannon) builder.Header("Armor Fragments");
 
             if (canArmor)
             {
@@ -404,10 +485,18 @@ namespace ArmorFragments.UI
                     for (int i = 0; i < ArmorFaces.Count; i++) weightLabels[i + 1] = "  " + ArmorFaces.Names[i];
                     if (holeRow) weightLabels[ArmorFaces.Count + 1] = "  Hole walls";
                     Live(builder, weightLabels, () => string.Join("|", ArmorWeightTexts(holeRow)), () => ArmorWeightTexts(holeRow));
-                    Slider(builder, tags, "Hardness", "How hard the armor is compared with the shell: harder armor deflects shells at lower angles. 100% = reference.",
-                        10f, 300f, 5f, tags.Armor.Hardness, " %", v => tags.Armor.Hardness = v);
-                    Slider(builder, tags, "Brittleness", "How easily the plate shatters into fragments. (Not used yet: energy model.)",
-                        0f, 100f, 5f, tags.Armor.Brittleness, " %", v => tags.Armor.Brittleness = v);
+                    // The steel: hardness from soft to hard (Brinell), quality, and a face-hardened face (ArmorMaterial).
+                    builder.Text("Steel", PlateSteelName(tags.Armor));
+                    Slider(builder, tags, "Hardness", "Soft to hard steel (Brinell hardness). Harder resists more per millimeter and makes shells skid and shatter, but it is " +
+                                                      "less tough: it throws more spall, and against a shell much wider than the plate is thick it breaks. Rolled armor is about 280.",
+                        ArmorMaterial.MinPlateBhn, ArmorMaterial.MaxPlateBhn, 5f, tags.Armor.HardnessBhn, " BHN", v => tags.Armor.HardnessBhn = v, true);
+                    Slider(builder, tags, "Quality", "How well the steel was made. Poor steel is less tough (more spall, more cracking) and a little weaker.",
+                        0f, 100f, 5f, tags.Armor.Quality, " %", v => tags.Armor.Quality = v, true);
+                    builder.Toggle("Face-hardened",
+                        "A very hard face (" + ArmorMaterial.FaceBhn.ToString("0", CultureInfo.InvariantCulture) + " BHN) on this steel: it shatters uncapped shells and makes shells skid. An AP cap counters it.",
+                        tags.Armor.FaceHardened, on => Switch(tags, () => tags.Armor.FaceHardened = on));
+                    builder.Text("Toughness", (ArmorMaterial.PlateToughness(tags.Armor.HardnessBhn, tags.Armor.Quality) * 100f).ToString("0", CultureInfo.InvariantCulture) +
+                                              "% (spall " + tags.Armor.Brittleness.ToString("0", CultureInfo.InvariantCulture) + "%)");
                 }
             }
 
@@ -426,65 +515,93 @@ namespace ArmorFragments.UI
                     ? builtCutArmor.Count + " block" + (builtCutArmor.Count == 1 ? "" : "s") : "none");
             }
 
+            // Mod cannon: one switch for everything the mod does with this gun. On, its sections appear (Ammunition, Mouse aim); off, it is
+            // the game's own cannon again (its shell settings and its mouse aim marks are taken off). A gun that only has an older mouse aim
+            // mark counts as on, so the mark can be seen and cleared.
+            bool modCannon = canCannon && (tags.Cannon != null || tags.Pointer != null);
             if (canCannon)
             {
-                // Ammunition: the mod's shell settings and the ammo racks, folded away (Mouse aim follows under its own header).
-                builder.Header("Ammunition", collapsed: true);
-                builder.Toggle("Mod shell settings",
-                    "Describes the shells this cannon fires (hardness, fuse, filler, casing) and lets it draw from ammo racks.",
-                    tags.Cannon != null,
-                    on => Switch(tags, () => tags.Cannon = on ? new CannonTag() : null));
+                builder.Toggle("Mod cannon",
+                    "The mod works this cannon out: its shells (hardness, fuse, filler, air drag, penetration), ammo racks and mouse aim. " +
+                    "Off: the game's own cannon, and the mod's settings on it are removed.",
+                    modCannon,
+                    on => Switch(tags, () =>
+                    {
+                        if (on)
+                        {
+                            // A new mod cannon starts as a plain AP shell; caps, filler and fuze are added in the Shell panel.
+                            if (tags.Cannon == null) tags.Cannon = new CannonTag { FillerPercent = 0f };
+                        }
+                        else
+                        {
+                            tags.Cannon = null;
+                            tags.Pointer = null;
+                        }
+                    }));
+            }
 
-                // Estimated penetration, for every cannon: the energy model's own rule for a real hit, at the
-                // muzzle, against armor of the current resistance. One short value per row.
-                PartScript gunPart = part;
-                Live(builder, new[] { "Shell energy", "Shell mass", "Muzzle velocity",
-                                      "Penetration, 0 deg", "Penetration, 30 deg", "Penetration, 60 deg" },
-                     () => PenetrationSignature(gunPart), () => PenetrationTexts(gunPart));
+            if (modCannon)
+            {
+                // The shell's design lives in the Shell panel beside the part properties (ShellPanel). If that panel can't be made, the
+                // rows go here under a header of their own.
+                // Under its "Shell" header: the game's own shell controls (type, style, velocity, caliber, tracers), moved over from the
+                // Cannon section, then the mod's.
+                SyncGameTypes(part);   // the game's Projectile Type follows the filler
+
+                PanelBuilder shell = ShellPanel.Begin();
+                if (shell == null)
+                {
+                    builder.Header("Shell");
+                    shell = builder;
+                }
+                else
+                {
+                    shellBuilt = true;
+                    ShellPanel.AdoptGameControls(shell, VelocityRow);   // (the window's own title says "Shell": no header that folds it away)
+                }
 
                 if (tags.Cannon != null)
+                    ShellRows(shell, tags);
+
+                // Estimated penetration: the energy model's own rule for a real hit, at the muzzle, against armor of the current
+                // resistance. One short value per row.
+                PartScript gunPart = part;
+                Live(shell, new[] { "Shell energy", "Shell mass", "Muzzle velocity",
+                                    "Plate beaten, 0 deg", "Plate beaten, 30 deg", "Plate beaten, 60 deg" },
+                     () => PenetrationSignature(gunPart), () => PenetrationTexts(gunPart));
+
+                // The performance graph and table (ShellReadoutView), last in the shell's panel: its header folds them away.
+                if (tags.Cannon != null)
                 {
-                    Slider(builder, tags, "Shell hardness", "Hardness of the shell: a harder shell is deflected less by the armor. 100% = reference.",
-                        10f, 300f, 5f, tags.Cannon.ShellHardness, " %", v => tags.Cannon.ShellHardness = v);
-
-                    // What kind of shell it is. The game's own Projectile Type says if it is explosive; the fuse
-                    // tells the two explosive kinds apart.
-                    bool explosive = IsExplosive();
-                    builtExplosive = explosive;
-                    builtCannonRows = true;
-                    AmmoKind kind = Ammunition.KindOf(explosive, tags.Cannon);
-                    builder.Text("Shell kind", Describe(kind));
-
-                    if (explosive)
+                    try
                     {
-                        builder.Toggle("Fuse",
-                            "Gives the shell a fuse (APHE): it goes through armor and bursts inside, after the distance below. Without one (HE) it bursts on the first thing it touches. Switching it resets the filler to the new kind's default.",
-                            tags.Cannon.Fuse.HasValue,
-                            on => Switch(tags, () =>
-                            {
-                                tags.Cannon.Fuse = on ? ArmorFragmentsPlugin.DefaultFuse.Value : (float?)null;
-                                tags.Cannon.FillerPercent = null;
-                            }));
-                        if (tags.Cannon.Fuse.HasValue)
-                            Slider(builder, tags, "Fuse distance", "Meters the shell flies after its first impact before it bursts.",
-                                0.1f, 10f, 0.1f, tags.Cannon.Fuse.Value, " m", v => tags.Cannon.Fuse = v);
-                        Slider(builder, tags, "Filler", "Explosive filler, as a percent of the shell's mass. The rest is the casing, which breaks into the fragments. It starts at the default of the kind of shell (HE and APHE have their own).",
-                            0f, 50f, 0.5f, tags.Cannon.FillerPercent ?? Ammunition.DefaultFillerPercent(kind), " %",
-                            v => tags.Cannon.FillerPercent = v);
-                        Slider(builder, tags, "Shell brittleness", "How easily the shell's casing breaks into small fragments. A brittle casing makes more, smaller fragments (a stronger burst, with more filler, breaks it up more too). A bigger caliber makes bigger fragments.",
-                            0f, 100f, 5f, tags.Cannon.Brittleness ?? ArmorFragmentsPlugin.DefaultShellBrittleness.Value, " %",
-                            v => tags.Cannon.Brittleness = v);
+                        ShellReadoutView.Build(shell, gunPart, () => PenetrationSignature(gunPart));
                     }
+                    catch (Exception e)
+                    {
+                        ArmorFragmentsPlugin.Log.LogWarning("Shell performance read-out not built: " + e.Message);
+                    }
+                }
 
+                // The ammo racks, in the game's Cannon section under Minimum Firing Delay (or here, under a header, if that section
+                // can't be found).
+                if (tags.Cannon != null)
+                {
+                    PanelBuilder ammo = CannonSectionRows();
+                    if (ammo == null)
+                    {
+                        builder.Header("Ammunition", collapsed: true);
+                        ammo = builder;
+                    }
                     // The ammo racks this cannon draws from ([CAN r=]), picked with the game's part picker, in the
                     // order it empties them. With racks, the game's Ammo Count slider is hidden
                     // (AmmoCountVisibilityPatch) and the rows below say how many rounds it really has.
                     PartScript cannonPart = part;
                     List<PartData> racks = AmmoRacks.DesignCannonRacks(cannonPart);
                     if (racks.Count == 0)
-                        builder.Text("Ammo racks", "None: uses Ammo Count");
+                        ammo.Text("Ammo racks", "None: uses Ammo Count");
                     for (int i = 0; i < racks.Count; i++)
-                        builder.Text("Rack " + (i + 1), AmmoRacks.DesignLabel(racks[i]) + " (id " + racks[i].Id + ")");
+                        ammo.Text("Rack " + (i + 1), AmmoRacks.DesignLabel(racks[i]) + " (id " + racks[i].Id + ")");
 
                     List<KeyValuePair<string, Action>> rackButtons = new List<KeyValuePair<string, Action>>
                     {
@@ -492,13 +609,13 @@ namespace ArmorFragments.UI
                     };
                     if (racks.Count > 0)
                         rackButtons.Add(new KeyValuePair<string, Action>("Remove rack", () => PickRack(cannonPart, false)));
-                    builder.Buttons(rackButtons);
+                    ammo.Buttons(rackButtons);
 
-                    Live(builder, new[] { "Rounds", "Round (W x L)", "Shell" },
+                    Live(ammo, new[] { "Rounds", "Round (W x L)", "Shell" },
                          () => CannonSignature(cannonPart), () => CannonTexts(cannonPart));
                     // Rack-fed cannons are loaded by the crew (Crew.cs).
                     if (racks.Count > 0)
-                        Live(builder, new[] { "Reload", "Loaded by", "Round weight" },
+                        Live(ammo, new[] { "Reload", "Loaded by", "Round weight" },
                              () => string.Join("|", ReloadTexts(cannonPart)), () => ReloadTexts(cannonPart));
                 }
             }
@@ -625,11 +742,222 @@ namespace ArmorFragments.UI
                     on => Switch(tags, () => tags.Turret = on ? new TurretTag() : null));
             }
 
-            if (canPointer)
+            if (canPointer && (!canCannon || modCannon))
             {
-                if (canCannon) builder.Header("Mouse aim");
+                if (canCannon) builder.Header("Mouse aim", collapsed: true);
                 PointerRows(builder, tags, canCannon);
             }
+        }
+
+        // What kind of steel a plate is, by its hardness.
+        private static string PlateSteelName(ArmorTag armor)
+        {
+            float bhn = armor.HardnessBhn;
+            string name = bhn < 200f ? "Structural steel" : bhn < 330f ? "Rolled armor (RHA)" : bhn < 430f ? "Hard rolled armor" : "High-hardness armor";
+            return name + (armor.FaceHardened ? ", face-hardened" : "");
+        }
+
+        // ---- Shell (the Shell panel) ------------------------------------------------------------------------------
+
+        // The selected cannon's shell (ShellDesign). Type picks what kind of shell it is (the rows below are that type's; each type keeps
+        // its own settings), Era the technology it was made with (its quality and filler, and a shaped charge's power: ShellEras).
+        //  - Steel: one shell from solid shot to high explosive. Its length and caps (a slug's), its hardness, its filler and, for an
+        //    explosive shell, its fuze and casing. The name it reads out follows from these.
+        //  - HEAT: a shaped charge with a nose fuze. Its length, a standoff nose, and its charge.
+        //  - APCR / HVAP: a hard core in a light full-caliber body. Its length, the core's width and material.
+        private static readonly string[] ShellTypes = { "AP / HE", "HEAT", "APCR / HVAP", "HESH", "Sabot" };
+
+        // Under the game's Projectile Velocity slider (which stops at 1,250 m/s): a box to type any muzzle velocity.
+        private static void VelocityRow(PanelBuilder builder)
+        {
+            CannonData data = SelectedCannon();
+            if (data == null) return;
+            builder.TextInput("Exact velocity (m/s)", "Any muzzle velocity, past the slider's 1,250 m/s too. Moving the slider again sets it back to " +
+                              "the slider's range. The faster the shell, the farther it flies in one physics step, so very fast shells can miss thin parts close to the gun.",
+                data.ProjectileVelocity.ToString("0.#", CultureInfo.InvariantCulture), 10, typed =>
+                {
+                    float value;
+                    if (!float.TryParse(typed.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+                        value <= 0f || float.IsInfinity(value))
+                    {
+                        Assets.Scripts.Design.Designer.Instance.ShowMessage("Type a muzzle velocity in m/s, for example 1600.", 7f);
+                        rebuildPending = true;
+                        return;
+                    }
+                    ShellPanel.SetGameVelocity(value);
+                    rebuildPending = true;
+                }, "1600");
+        }
+
+        private static void ShellRows(PanelBuilder builder, PartTags tags)
+        {
+            CannonData data = SelectedCannon();
+            ShellDesign design = ShellDesign.Of(data, tags.Cannon);
+            builtCannonRows = true;
+            builtCannonSignature = GameShellSignature();
+
+            if (!design.Sphere)
+                builder.Choice("Type", "What kind of shell it is. AP / HE: a steel shell, from solid shot to high explosive. HEAT: a shaped charge whose jet " +
+                               "goes the same depth at any range or speed. APCR / HVAP: a hard core in a light body, very fast and deep up close, but it " +
+                               "loses its speed quickly with range. HESH: plastic explosive that squashes flat on the plate and tears a scab off its back, the same at " +
+                               "any range and hardly bothered by slope. Sabot: a hard penetrator in a light sabot that falls away at the muzzle, so only the penetrator flies, " +
+                               "fast and flat: a short spun core is APDS, a long finned rod APFSDS, the deepest and flattest of all. Each type keeps its own settings.",
+                               ShellTypes, design.TypeIndex,
+                               i => Switch(tags, () => tags.Cannon.ShellType = i == 0 ? (int?)null : i));
+            ShellEra firstEra = ShellEras.First(design.TypeIndex);
+            builder.Choice("Era", "The technology it was made with: the quality of the shell and its steel, the strength of its explosive (a stronger one " +
+                           "throws the casing faster and breaks it finer), and how deep a shaped charge goes. HEAT, APCR / HVAP and sabot start in WWII (long finned rods in the Cold War), HESH in the Cold War; " +
+                           "modern HESH has a somewhat stronger plastic explosive. " + ShellEras.Name(design.Era) + ": " + ShellEras.YearsOf(design.Era) + ".",
+                           ShellEras.NamesFrom(firstEra), (int)design.Era - (int)firstEra,
+                           i => Switch(tags, () => tags.Cannon.Era = i + (int)firstEra));
+
+            builder.Text("Shell", design.Name);
+            // Short values: a text row is one line high, and a longer value runs into the rows around it.
+            builder.Text("Weight", design.MassKg.ToString("0.00", CultureInfo.InvariantCulture) + " kg" +
+                                   (design.Sabot ? " (" + design.FlightMassKg.ToString("0.00", CultureInfo.InvariantCulture) + " flies)" : "") + ", " +
+                                   (design.LengthM * 1000f).ToString("0", CultureInfo.InvariantCulture) + " mm long");
+            builder.Text("Quality", design.Quality.ToString("0", CultureInfo.InvariantCulture) + "% (era)");
+
+            if (design.Heat)
+            {
+                HeatRows(builder, tags, design);
+                return;
+            }
+            if (design.Sabot)
+            {
+                SabotRows(builder, tags, design);
+                return;
+            }
+            if (design.SubCaliber)
+            {
+                SubCaliberRows(builder, tags, design);
+                return;
+            }
+            if (design.Hesh)
+            {
+                HeshRows(builder, design, tags);
+                return;
+            }
+
+            if (!design.Sphere)
+            {
+                Slider(builder, tags, "Length", "The shell's length in calibers. A longer shell is heavier: it keeps its speed better and hits harder, and its round takes more room in a rack.",
+                    ShellDesign.MinLength, ShellDesign.MaxLength, 0.1f, design.LengthCalibers, " cal", v => tags.Cannon.LengthCalibers = v, true);
+                builder.Toggle("AP cap",
+                    "A cap of softer steel over the hard nose: it takes the first shock, so the nose survives hard armor and bites into slopes. Blunt and heavy: it adds drag and weight.",
+                    tags.Cannon.ApCap, on => Switch(tags, () => tags.Cannon.ApCap = on));
+                builder.Toggle("Windshield",
+                    "A thin hollow ballistic cap over the nose (or over the AP cap): it streamlines the shell and crumples on impact.",
+                    tags.Cannon.Windshield, on => Switch(tags, () => tags.Cannon.Windshield = on));
+            }
+
+            Slider(builder, tags, "Shell hardness", "Soft to hard steel for the nose (Brinell hardness). A harder nose holds its shape against harder armor and skids less, " +
+                                                    "but it is more brittle: it shatters sooner on hard plates at high speed (an AP cap protects it). A hardened AP nose is about 600; an HE body about 250.",
+                ArmorMaterial.MinShellBhn, ArmorMaterial.MaxShellBhn, 10f, tags.Cannon.ShellBhn, " BHN", v => tags.Cannon.ShellBhn = v);
+
+            Slider(builder, tags, "Filler", "Explosive filler, as a percent of the shell's mass. More filler is a lighter shell with thinner walls and a bigger burst. 0 = solid shot; up to " +
+                    ShellDesign.ApheMaxFiller.ToString("0", CultureInfo.InvariantCulture) + "% APHE, up to " + ShellDesign.SapheMaxFiller.ToString("0", CultureInfo.InvariantCulture) + "% SAPHE, above that HE.",
+                0f, 50f, 0.5f, design.FillerPercent, " %", v => tags.Cannon.FillerPercent = v, true);
+
+            if (!design.Explosive) return;
+
+            builder.Text("Fuze", design.Fuze == FuzeKind.Delay ? "Delay (base)" : "Instant (nose)");
+            float keepDelay = design.DelayMs;
+            builder.Buttons(new List<KeyValuePair<string, Action>>
+            {
+                new KeyValuePair<string, Action>("Instant", () => Switch(tags, () => { tags.Cannon.FuseDelayMs = null; tags.Cannon.Fuse = null; })),
+                new KeyValuePair<string, Action>("Delay", () => Switch(tags, () => { tags.Cannon.FuseDelayMs = keepDelay; tags.Cannon.Fuse = null; })),
+            }, design.Fuze == FuzeKind.Delay ? 1 : 0);
+            if (design.Fuze == FuzeKind.Delay)
+            {
+                Slider(builder, tags, "Fuze delay", "Milliseconds from the moment armor starts the fuze to the burst. A faster shell gets further in the same time.",
+                    0f, 50f, 0.1f, design.DelayMs, " ms", v => { tags.Cannon.FuseDelayMs = v; tags.Cannon.Fuse = null; });
+                Slider(builder, tags, "Fuze sensitivity", "Armor (mm along the shell's path) it takes to start the fuze. A thinner plate or a soft part leaves it unstarted: the shell may pass through without bursting.",
+                    0f, 100f, 1f, design.SensitivityMm, " mm", v => tags.Cannon.FuseSensitivityMm = v);
+            }
+            // How finely the casing breaks up follows from the shell's steel (Shell hardness and the era's quality).
+            CasingRow(builder, design);
+        }
+
+        private static void CasingRow(PanelBuilder builder, ShellDesign design)
+        {
+            builder.Text("Casing", (design.CasingBrittleness * 100f).ToString("0", CultureInfo.InvariantCulture) + "% brittle, " +
+                                   (design.CasingBrittleness > 0.6f ? "fine" : design.CasingBrittleness > 0.35f ? "medium" : "coarse") + " fragments");
+        }
+
+        // A HEAT shell's own rows: its length, which is its nose's standoff (its fuze is a nose fuze; its jet's depth is in the penetration rows).
+        private static void HeatRows(PanelBuilder builder, PartTags tags, ShellDesign design)
+        {
+            Slider(builder, tags, "Length", "The shell's length in calibers, and so how far ahead of the charge its nose reaches (" +
+                                            HeatJet.ReferenceStandoff.ToString("0.0", CultureInfo.InvariantCulture) + " charge widths at " +
+                                            ShellDesign.DefaultLength.ToString("0.0", CultureInfo.InvariantCulture) + " cal). More standoff lets the jet form " +
+                                            "and go deeper, until it starts to break up (further for a later era). A longer shell is also heavier.",
+                ShellDesign.MinLength, ShellDesign.MaxLength, 0.1f, design.LengthCalibers, " cal", v => tags.Cannon.LengthCalibers = v, true);
+            builder.Text("Standoff", design.NoseStandoffCD.ToString("0.0", CultureInfo.InvariantCulture) + " charge widths");
+            builder.Text("Fuze", "Instant (nose)");
+            CasingRow(builder, design);
+        }
+
+        // A HESH shell's own rows: its length (how much explosive it carries), its charge and its fuze. What its pat does is in the readout.
+        private static void HeshRows(PanelBuilder builder, ShellDesign design, PartTags tags)
+        {
+            Slider(builder, tags, "Length", "The shell's length in calibers. A quarter of its weight is explosive, so a longer shell carries more and scabs " +
+                                            "thicker plate; it is also heavier.",
+                ShellDesign.MinLength, ShellDesign.MaxLength, 0.1f, design.LengthCalibers, " cal", v => tags.Cannon.LengthCalibers = v, true);
+            float charge = design.MassKg * design.FillerPercent / 100f;
+            builder.Text("Charge", charge.ToString("0.00", CultureInfo.InvariantCulture) + " kg (" +
+                                   (charge * design.FillerStrength).ToString("0.00", CultureInfo.InvariantCulture) + " kg TNT)");
+            builder.Text("Fuze", "Base, once the nose squashes");
+            CasingRow(builder, design);
+        }
+
+        // An APCR / HVAP shell's own rows: the round's length (its light body), the core's width and its material. The penetration rows read
+        // out what the core gets through.
+        private static void SubCaliberRows(PanelBuilder builder, PartTags tags, ShellDesign design)
+        {
+            Slider(builder, tags, "Length", "The round's length in calibers. The core runs 42% of it: a longer round has a longer, heavier core that gets " +
+                                            "through more, and the round weighs more.",
+                ShellDesign.MinLength, ShellDesign.MaxLength, 0.1f, design.LengthCalibers, " cal", v => tags.Cannon.LengthCalibers = v, true);
+            Slider(builder, tags, "Core width", "The core's diameter as a share of the caliber. A wider core is heavier and gets through more, but the round " +
+                                                "weighs more. WWII cores were about 40% (German) to 45 to 50% (US HVAP).",
+                ShellDesign.MinCorePercent, ShellDesign.MaxCorePercent, 1f, design.CorePercent, " %", v => tags.Cannon.CorePercent = v, true);
+            List<CoreMaterial> cores = CoreMaterials.OfEra(design.Era);
+            builder.Choice("Core", "What the core is made of. T carbide (tungsten carbide): very hard but brittle, it can break up on hard or sloped plates at " +
+                                   "high speed. Tungsten alloy (tungsten heavy alloy): dense and tough, it flattens instead of breaking. Uranium (DU, depleted uranium): " +
+                                   "densest, tough, and its debris burns. " +
+                                   "Steel: cheap, as an AP shell's nose. Tungsten alloy and uranium come in the Cold War.",
+                cores.ConvertAll(CoreMaterials.Name), Math.Max(cores.IndexOf(design.Core), 0),
+                i => Switch(tags, () => tags.Cannon.CoreMaterial = (int)cores[i]));
+            builder.Text("Core size", design.CoreCaliberMm.ToString("0", CultureInfo.InvariantCulture) + " mm, " +
+                                      design.CoreMassKg.ToString("0.00", CultureInfo.InvariantCulture) + " kg");
+            builder.Toggle("Windshield",
+                "Off: APCR, the German style (a ballistic cap on the core, a light body). On: HVAP, the US style (a light alloy windshield over a " +
+                "full-caliber body). Both fly streamlined; the windshield adds a little weight.",
+                tags.Cannon.Windshield, on => Switch(tags, () => tags.Cannon.Windshield = on));
+            builder.Text("Body", "light alloy, strips off on armor");
+        }
+
+        private static void SabotRows(PanelBuilder builder, PartTags tags, ShellDesign design)
+        {
+            Slider(builder, tags, "Penetrator width", "The penetrator's diameter as a share of the bore; the sabot fills the rest. A wider one is " +
+                   "heavier and gets through more. APDS cores were about 40 to 50% of the bore; rods from about 30% (early) down to about 20% " +
+                   "(modern 120 mm).",
+                ShellDesign.MinSabotPercent, ShellDesign.MaxSabotPercent, 1f, design.CorePercent, " %", v => tags.Cannon.CorePercent = v, true);
+            Slider(builder, tags, "Penetrator length", "The penetrator's length in its own widths (L/D). Up to " +
+                   ShellDesign.FinLd.ToString("0", CultureInfo.InvariantCulture) + " it is a spun core (APDS): spin keeps it straight only " +
+                   "while it is short. Longer, it is a rod with fins (APFSDS, from the Cold War): it gets through more (its length is what it " +
+                   "spends going in) and turns less on slopes, but weighs more. Early rods were about 10 to 15, modern ones 25 to 30.",
+                ShellDesign.MinSabotLd, ShellDesign.MaxLdOf(design.Era), 0.5f, design.PenetratorLd, "", v => tags.Cannon.PenetratorLd = v, true);
+            List<CoreMaterial> cores = CoreMaterials.OfEra(design.Era);
+            builder.Choice("Penetrator", "What the penetrator is made of. T carbide (tungsten carbide): very hard but brittle, it can break up on hard or " +
+                                         "sloped plates at high speed. Tungsten alloy: dense and tough, it wears away as it goes in. Uranium (DU): densest, " +
+                                         "and its debris burns. Steel: the cheapest, as the early Soviet rods. Tungsten alloy and uranium come in the Cold War.",
+                cores.ConvertAll(CoreMaterials.Name), Math.Max(cores.IndexOf(design.Core), 0),
+                i => Switch(tags, () => tags.Cannon.CoreMaterial = (int)cores[i]));
+            builder.Text("Penetrator", design.CoreCaliberMm.ToString("0", CultureInfo.InvariantCulture) + " x " +
+                                       design.CoreLengthMm.ToString("0", CultureInfo.InvariantCulture) + " mm, " +
+                                       design.CoreMassKg.ToString("0.00", CultureInfo.InvariantCulture) + " kg");
+            builder.Text("Sabot", design.SabotMassKg.ToString("0.00", CultureInfo.InvariantCulture) + " kg, falls away at the muzzle");
         }
 
         // ---- Turret groups (mouse aim) ---------------------------------------------------------------------------
@@ -1486,31 +1814,43 @@ namespace ArmorFragments.UI
 
         // Ammo from, Rounds, Round (W x L), Shell
         // Shell energy, Shell mass, Muzzle velocity, Penetration at 0, 30 and 60 deg.
-        // A shell gets through a plate when its energy beats ArmorResistance x thickness / cos(angle) x its
-        // cross-section in cm2 (EnergyModel.ArmorAbsorption), so the thickest plate it beats is
-        // energy / (resistance x area) x cos(angle). At the muzzle (the shell slows down with distance);
-        // ricochets and the plate's hardness are not counted.
+        // The thickest rolled armor plate it gets through (EnergyModel.PenetrationLimitMm), square to the plate, at the muzzle
+        // (the shell slows down with distance); slanted, by the slope effect (EnergyModel.SlopeMultiplier). Ricochets and shatter are not counted.
         private static string[] PenetrationTexts(PartScript cannonPart)
         {
             AmmoRound round;
             if (!AmmoRound.TryFromPart(cannonPart, out round)) return new[] { "-", "-", "-", "-", "-", "-" };
 
             float energy = round.Energy;   // J
-            float radiusCm = round.CaliberMm * 0.05f;
-            float areaCm2 = Mathf.PI * radiusCm * radiusCm;
-            float resistance = Mathf.Max(ArmorFragmentsPlugin.ArmorResistance.Value, 0.001f);
-            float headOn = energy / (resistance * Mathf.Max(areaCm2, 0.0001f));   // mm
+            CannonData data = null;
+            foreach (PartModifierData modifier in cannonPart.Part.Modifiers)
+                if (modifier is CannonData) data = (CannonData)modifier;
+            // What reaches a plate: a sabot round's penetrator, without its sabot.
+            ShellDesign built = data != null ? ShellDesign.FromCannon(data) : default(ShellDesign);
+            float flying = data != null ? built.FlightMassKg : round.ShellMass;
+            energy = 0.5f * flying * round.Velocity * round.Velocity;
+            ShellInfo shell = new ShellInfo { Mass = flying, Speed = round.Velocity, CaliberMm = round.CaliberMm };
+            if (data != null) built.Configure(ref shell);
+            ArmorTag rha = new ArmorTag();   // rolled armor of good quality
 
             // HE bursts on the first thing it touches (FragmentSpawner.BurstOnSurface): the shell itself goes
-            // through nothing, only its fragments do. APHE goes through like AP.
-            bool bursts = KindOfCannon(cannonPart) == AmmoKind.HE;
-            string Mm(float angle) => bursts
+            // through nothing, only its fragments do. APHE goes through like AP. A HEAT shell's jet goes its depth along its path at any
+            // range (HeatJet): the plate it beats at an angle is that depth x cos(angle).
+            bool bursts = KindOfCannon(cannonPart) == AmmoKind.HE && !shell.Heat && !shell.Hesh;
+            float heshCharge = shell.Mass * shell.FillerFraction * (shell.FillerStrength > 0f ? shell.FillerStrength : 1f);
+            string Mm(float angle) => shell.Hesh
+                ? (ContactBlast.SquashChance(angle) >= 0.5f
+                    ? ContactBlast.Judge(heshCharge, shell.CaliberMm, shell.PenLengthMm, 0f, 1f, rha.HardnessBhn, true).ScabMm.ToString("F0", CultureInfo.InvariantCulture) + " mm (scab)"
+                    : "skids")
+                : shell.Heat
+                ? (shell.JetMm * HeatJet.StandoffFactor(shell.NoseStandoffCD, shell.BreakupCD) / HeatJet.PlateCostMm(new ArmorTag { Thickness = 1f }, angle)).ToString("F0", CultureInfo.InvariantCulture) + " mm (jet)"
+                : bursts
                 ? "none (HE bursts)"
-                : (headOn * Mathf.Cos(angle * Mathf.Deg2Rad)).ToString("F0", CultureInfo.InvariantCulture) + " mm";
+                : EnergyModel.MostThicknessMm(shell, rha, angle).ToString("F0", CultureInfo.InvariantCulture) + " mm";
             return new[]
             {
                 (energy / 1000f).ToString("F0", CultureInfo.InvariantCulture) + " kJ",
-                round.ShellMass.ToString("F2", CultureInfo.InvariantCulture) + " kg",
+                flying.ToString("F2", CultureInfo.InvariantCulture) + " kg",
                 round.Velocity.ToString("F0", CultureInfo.InvariantCulture) + " m/s",
                 Mm(0f),
                 Mm(30f),
@@ -1520,22 +1860,19 @@ namespace ArmorFragments.UI
 
         private static AmmoKind KindOfCannon(PartScript cannonPart)
         {
-            bool explosive = false;
             foreach (PartModifierData modifier in cannonPart.Part.Modifiers)
             {
                 CannonData data = modifier as CannonData;
-                if (data == null) continue;
-                explosive = data.AmmoType == CannonData.ProjectileType.Explosive;
-                break;
+                if (data != null) return ShellDesign.Of(data, TagCodec.Parse(cannonPart.Part.Name).Cannon).Behaviour;
             }
-            return Ammunition.KindOf(explosive, TagCodec.Parse(cannonPart.Part.Name).Cannon);
+            return AmmoKind.AP;
         }
 
         private static string PenetrationSignature(PartScript cannonPart)
         {
             AmmoRound round;
             return (AmmoRound.TryFromPart(cannonPart, out round) ? round.Describe() + round.ShellMass : "") +
-                   "|" + ArmorFragmentsPlugin.ArmorResistance.Value + "|" + KindOfCannon(cannonPart);
+                   "|" + cannonPart.Part.Name + "|" + KindOfCannon(cannonPart);
         }
 
         // Rounds, Round (W x L), Shell

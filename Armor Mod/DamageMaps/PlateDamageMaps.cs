@@ -56,7 +56,7 @@ namespace ArmorFragments
         private const int MaxPitsPerCloud = 96; // fragment marks drawn per plate for one burst
 
         private struct Hole { public int Axis; public bool Front; public float U, V, R; }
-        private struct Dent { public int Axis; public float U, V, R, D; }
+        private struct Dent { public int Axis; public bool Front, Torn; public float U, V, R, D; }   // Torn: metal torn off (a scab), not pushed aside
 
         private sealed class PlateState
         {
@@ -191,8 +191,11 @@ namespace ArmorFragments
 
         // ---- What the model asks ------------------------------------------------------------------
 
-        // Is this point of the plate a hole? 'worldNormal' is the surface normal on the side that was hit.
-        public static bool InHole(PartScript part, Vector3 worldPoint, Vector3 worldNormal)
+        // Does something this wide pass through a hole here without touching metal? 'worldNormal' is the surface normal on the side that was
+        // hit; 'radius' (meters) is the shell's (0 for a point, such as a fragment). The shell's center and eight points around its edge must
+        // all lie in a hole (the holes of several hits together count as one opening). A shell wider than the hole, or overlapping its rim,
+        // meets the plate and widens the hole.
+        public static bool InHole(PartScript part, Vector3 worldPoint, Vector3 worldNormal, float radius = 0f)
         {
             if (States.Count == 0 || !Weakens) return false;
             PlateState state;
@@ -202,8 +205,21 @@ namespace ArmorFragments
             float facing;
             if (!ChooseAxis(state.Info, part.transform.InverseTransformDirection(worldNormal).normalized, out axis, out facing)) return false;   // an edge: no map there
             PlateGeometry g = state.Info.GeometryOf(axis);
-            bool front = facing > 0f;
-            Vector2 at = g.ToPlane(part.transform.InverseTransformPoint(worldPoint));
+            Vector3 local = part.transform.InverseTransformPoint(worldPoint);
+            bool front = IsHollow(g, state.Info.ThicknessM) ? OnFront(g, local) : facing > 0f;
+            Vector2 at = g.ToPlane(local);
+            if (!InAnyHole(state, axis, front, at)) return false;
+            if (radius <= 0f) return true;
+            for (int i = 0; i < 8; i++)
+            {
+                float a = i * Mathf.PI / 4f;
+                if (!InAnyHole(state, axis, front, at + radius * new Vector2(Mathf.Cos(a), Mathf.Sin(a)))) return false;
+            }
+            return true;
+        }
+
+        private static bool InAnyHole(PlateState state, int axis, bool front, Vector2 at)
+        {
             foreach (Hole hole in state.Holes)
             {
                 if (hole.Axis != axis || hole.Front != front) continue;
@@ -215,6 +231,25 @@ namespace ArmorFragments
 
         // Which of the block's faces a surface normal (in the part's frame) looks at: 0 = the plate's own two big faces, 1 and 2 = the sides of a
         // thick block. False if it lines up with none of them well enough (an edge or a corner, which has no map).
+        // A face of a hollow block: the block is much deeper across this map than the plate is thick, so the map's two faces are two
+        // plates of their own.
+        private static bool IsHollow(PlateGeometry g, float thicknessM)
+        {
+            return g.Depth > 1.5f * thicknessM + 0.01f;
+        }
+
+        // Which of the map's faces a point is on (the front is +N).
+        private static bool OnFront(PlateGeometry g, Vector3 partLocal)
+        {
+            return Vector3.Dot(partLocal - g.Origin, g.N) > 0f;
+        }
+
+        // The face a record belongs to: on a hollow block, the struck plate (a hit from inside comes in through the other side of it).
+        private static bool PlateSide(PlateImpact impact)
+        {
+            return impact.Inside ? !impact.Front : impact.Front;
+        }
+
         private static bool ChooseAxis(PlateInfo info, Vector3 normalLocal, out int axis, out float facing)
         {
             axis = 0;
@@ -231,40 +266,55 @@ namespace ArmorFragments
         }
 
         // The plate as it is at this point: thinner where it is dented. Returns the same tag if nothing changed.
-        public static ArmorTag Weakened(PartScript part, ArmorTag tag, Vector3 worldPoint)
+        //   worldNormal: the face's outward normal there, for a face of a per-face block (its own dents only); zero for a whole plate.
+        public static ArmorTag Weakened(PartScript part, ArmorTag tag, Vector3 worldPoint, Vector3 worldNormal = default(Vector3))
         {
-            float factor = ThicknessFactor(part, tag.Thickness, worldPoint);
+            float factor = ThicknessFactor(part, tag.Thickness, worldPoint, worldNormal);
             if (factor > 0.999f) return tag;
-            return new ArmorTag { Thickness = tag.Thickness * factor, Hardness = tag.Hardness, Brittleness = tag.Brittleness };
+            return tag.Plate(tag.Thickness * factor);
         }
 
         // The same for a plain thickness (a face of a per-face block): the thickness left, in mm.
-        public static float WeakenedMm(PartScript part, float thicknessMm, Vector3 worldPoint)
+        public static float WeakenedMm(PartScript part, float thicknessMm, Vector3 worldPoint, Vector3 worldNormal = default(Vector3))
         {
-            return thicknessMm * ThicknessFactor(part, thicknessMm, worldPoint);
+            return thicknessMm * ThicknessFactor(part, thicknessMm, worldPoint, worldNormal);
         }
 
         // 1 = untouched, down to 0.4 where the plate is dented.
-        private static float ThicknessFactor(PartScript part, float thicknessMm, Vector3 worldPoint)
+        // A face of a per-face block (worldNormal given) counts only the dents in that face; a whole plate, those in its big faces.
+        private static float ThicknessFactor(PartScript part, float thicknessMm, Vector3 worldPoint, Vector3 worldNormal)
         {
             if (States.Count == 0 || !Weakens) return 1f;
             PlateState state;
             if (!States.TryGetValue(part, out state) || state.Dents.Count == 0) return 1f;
 
-            PlateGeometry g = state.Info.Geometry;
+            int faceAxis = 0;
+            bool oneFace = false, faceFront = false;
+            if (worldNormal.sqrMagnitude > 1e-6f && ArmorFaces.IsPerFace(part))
+            {
+                float facing;
+                oneFace = ChooseAxis(state.Info, part.transform.InverseTransformDirection(worldNormal).normalized, out faceAxis, out facing);
+                if (!oneFace) faceAxis = 0;
+                faceFront = IsHollow(state.Info.GeometryOf(faceAxis), thicknessMm * 0.001f)
+                    ? OnFront(state.Info.GeometryOf(faceAxis), part.transform.InverseTransformPoint(worldPoint)) : facing > 0f;
+            }
+            PlateGeometry g = state.Info.GeometryOf(faceAxis);
             Vector2 at = g.ToPlane(part.transform.InverseTransformPoint(worldPoint));
             float thickness = Mathf.Max(thicknessMm * 0.001f, 0.001f);
-            float lost = 0f;
+            float lost = 0f, torn = 0f;
             foreach (Dent dent in state.Dents)
             {
-                if (dent.Axis != 0) continue;   // a dent in a side thins the block across its width, not the plate across its thickness
+                if (dent.Axis != faceAxis) continue;   // a dent in a side thins the block across its width, not the plate across its thickness
+                if (oneFace && dent.Front != faceFront) continue;   // the block's other face is another plate
                 float du = at.x - dent.U, dv = at.y - dent.V;
                 float rho = Mathf.Sqrt(du * du + dv * dv) / dent.R;
                 if (rho >= 1f) continue;
                 float bowl = 1f - rho * rho;
-                lost += dent.D * bowl * bowl;
+                if (dent.Torn) torn += dent.D * bowl * bowl;
+                else lost += dent.D * bowl * bowl;
             }
-            return Mathf.Clamp(1f - lost / thickness, 0.4f, 1f);
+            // Dented steel is pushed aside (the plate keeps at least 0.4 of itself there); torn-off steel is gone.
+            return Mathf.Clamp(Mathf.Clamp(1f - lost / thickness, 0.4f, 1f) - torn / thickness, 0.02f, 1f);
         }
 
         // ---- What the model tells ------------------------------------------------------------------
@@ -278,7 +328,8 @@ namespace ArmorFragments
         public static void OnImpact(PartScript part, ArmorTag armor, DamageKind kind, Vector3 point, Vector3 normalFacing,
                                     Vector3 direction, float caliberMeters, float strength, float angle, float delay,
                                     float shellMass = 0f, float speed = 0f, float keptEnergy = 1f, bool visualOnly = false, float deflection = 0f,
-                                    ShellProfile profile = default(ShellProfile))
+                                    ShellProfile profile = default(ShellProfile), bool apCap = false, bool shattered = false, bool heatJet = false,
+                                    float craterDepth = 0f, float yawDeg = 0f, float penLength = 0f)
         {
             // A real shell has already arrived: its marks and effects come now, not when the (slowed) picture of its ray gets there. Only the
             // simulated shot, which is a replay, waits for its ray.
@@ -314,11 +365,14 @@ namespace ArmorFragments
             Vector2 along = g.DirectionToPlane(directionLocal);
 
             float thickness = armor != null ? armor.Thickness * 0.001f : info.ThicknessM;
+            bool hollow = IsHollow(g, thickness);
             PlateImpact impact = new PlateImpact
             {
                 Kind = kind,
                 Axis = axis,
                 Front = signedFacing > 0f,
+                Hollow = hollow,
+                Inside = hollow && OnFront(g, part.transform.InverseTransformPoint(point)) != signedFacing > 0f,
                 U = at.x, V = at.y,
                 DirU = along.x, DirV = along.y,
                 Angle = angle,
@@ -332,11 +386,19 @@ namespace ArmorFragments
                 PlateBrittleness = armor != null ? armor.Brittleness / 100f : 0.5f,
                 KeptEnergy = keptEnergy,
                 Deflection = deflection,
-                Profile = profile,
+                Profile = shattered ? ShellProfile.Blunt : profile,
+                ApCap = apCap,
+                Shattered = shattered,
+                HeatJet = heatJet,
+                Depth = craterDepth,
+                YawDeg = yawDeg,   // a shattering core still arrives turned: its body slaps the plate as it breaks up
+                PenLength = penLength,
             };
 
             if (Weakens && !visualOnly) Record(part, info, impact);   // a simulated shot only draws: it never changes the armor model
             if (Visuals) Show(part, new[] { impact }, delay);
+            if (Visuals && shattered) ShatterPits(part, info, impact, delay);
+            if (Visuals && heatJet) JetSpatter(part, impact, delay);
             if (!visualOnly && ArmorFragmentsPlugin.DamageMapsShareMarks.Value) MarksSync.Send(part, impact, delay);   // the other players see it too
         }
 
@@ -350,8 +412,97 @@ namespace ArmorFragments
             if (!Visuals && !Weakens) return;
             PlateInfo info = remoteInfo;
             if (info == null) return;
+            if (impact.Shattered) impact.Profile = ShellProfile.Blunt;
+            impact.Hollow = IsHollow(info.GeometryOf(impact.Axis), impact.Thickness);
             if (Weakens) Record(part, info, impact);
             if (Visuals) Show(part, new[] { impact }, delay);
+            if (Visuals && impact.Shattered) ShatterPits(part, info, impact, delay);
+            if (Visuals && impact.HeatJet) JetSpatter(part, impact, delay);
+        }
+
+        // Around a shaped charge's hole, streaks running out from it to about JetSpatterReach charge diameters, more near the hole:
+        //  - BodyShare of them from the shell's body: when the charge goes off, the body still trails back along the shell's path, low over
+        //    the plate on the side it came from (the acute side), and its casing and blast strike there. Bigger streaks.
+        //  - The rest from the jet: its tail and the liner's slug splash out of the crater the way the shell was going (the obtuse side),
+        //    smaller and longer.
+        // Head-on both go every way; the more oblique the hit, the narrower each one's fan and the longer the streaks. Drawn only (they don't
+        // thin the plate), from the impact's seed so every player sees the same.
+        private const int JetSpatterCount = 96;   // all of them, whatever fragment marks the plate already has this frame
+        private const float JetSpatterReach = 3.5f;   // charge diameters
+        private const float BodyShare = 0.67f;
+
+        private static void JetSpatter(PartScript part, PlateImpact impact, float delay)
+        {
+            PitBuffer buffer;
+            if (!Pits.TryGetValue(part, out buffer)) Pits[part] = buffer = new PitBuffer();
+            buffer.Delay = Mathf.Min(buffer.Delay, delay);
+
+            float charge = impact.Caliber / HeatJet.JetWidthShare;   // the charge's diameter
+            System.Random random = new System.Random(impact.Seed ^ 0x3E7);
+            Vector2 along = new Vector2(impact.DirU, impact.DirV);
+            float facing = along.sqrMagnitude > 1e-6f ? Mathf.Atan2(along.y, along.x) : 0f;
+            float lean = Mathf.Sin(Mathf.Clamp(impact.Angle, 0f, 80f) * Mathf.Deg2Rad);
+            int fromBody = Mathf.RoundToInt(JetSpatterCount * BodyShare);
+            for (int i = 0; i < JetSpatterCount; i++)
+            {
+                bool body = i < fromBody;
+                // Half each fan's width: the body's spreads wider (a cylinder throws its casing sideways all along it).
+                float spread = Mathf.Lerp(Mathf.PI, (body ? 0.55f : 0.35f) * Mathf.PI, lean);
+                float a = (body ? facing + Mathf.PI : facing) + ((float)random.NextDouble() * 2f - 1f) * spread;
+                float t = (float)random.NextDouble();
+                float r = charge * (0.4f + (JetSpatterReach - 0.4f) * Mathf.Pow(t, 1.5f));   // more near the hole, thinning out further away
+                Vector2 outward = new Vector2(Mathf.Cos(a), Mathf.Sin(a));
+                buffer.Impacts.Add(new PlateImpact
+                {
+                    Kind = DamageKind.Ricochet,   // a short groove running outward
+                    Axis = impact.Axis,
+                    Front = impact.Front,
+                    Hollow = impact.Hollow, Inside = impact.Inside,
+                    U = impact.U + outward.x * r, V = impact.V + outward.y * r,
+                    DirU = outward.x, DirV = outward.y,
+                    Angle = (body ? 40f : 50f) + 30f * lean + 15f * (float)random.NextDouble(),   // longer streaks on a more oblique hit
+                    Caliber = charge * (body ? 0.12f + 0.14f * (float)random.NextDouble()     // the body's: about 1-2 cm wide for an 85 mm charge
+                                             : 0.08f + 0.10f * (float)random.NextDouble()),   // the jet's: a little smaller
+                    Strength = 0.15f + 0.3f * (float)random.NextDouble(),
+                    Thickness = impact.Thickness,
+                    Seed = unchecked(impact.Seed * 37 + i),
+                });
+            }
+        }
+
+        // The nose of a shell that shatters on the face breaks into pieces that fly out sideways along the plate and pit it around the hit:
+        // most within about 2 calibers, leaning the way the shell was going on an oblique hit. Drawn from the impact's seed, so every
+        // player who sees the mark sees the same pits.
+        private const int ShatterPitCount = 14;
+
+        private static void ShatterPits(PartScript part, PlateInfo info, PlateImpact impact, float delay)
+        {
+            PitBuffer buffer;
+            if (!Pits.TryGetValue(part, out buffer)) Pits[part] = buffer = new PitBuffer();
+            buffer.Delay = Mathf.Min(buffer.Delay, delay);
+
+            System.Random random = new System.Random(impact.Seed ^ 0x5A7);
+            Vector2 along = new Vector2(impact.DirU, impact.DirV);
+            along = along.sqrMagnitude > 1e-6f ? along.normalized : Vector2.zero;
+            float lean = Mathf.Sin(Mathf.Clamp(impact.Angle, 0f, 80f) * Mathf.Deg2Rad);
+            for (int i = 0; i < ShatterPitCount && buffer.Impacts.Count < MaxPitsPerCloud; i++)
+            {
+                float a = (float)random.NextDouble() * 2f * Mathf.PI;
+                float r = impact.Caliber * (0.7f + 1.5f * Mathf.Sqrt((float)random.NextDouble()));
+                Vector2 offset = new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * r + along * (r * lean);
+                buffer.Impacts.Add(new PlateImpact
+                {
+                    Kind = DamageKind.Pit,
+                    Axis = impact.Axis,
+                    Front = impact.Front,
+                    Hollow = impact.Hollow, Inside = impact.Inside,
+                    U = impact.U + offset.x, V = impact.V + offset.y,
+                    Caliber = impact.Caliber * (0.06f + 0.10f * (float)random.NextDouble()),
+                    Strength = 0.3f + 0.5f * (float)random.NextDouble(),
+                    Thickness = impact.Thickness,
+                    Seed = unchecked(impact.Seed * 31 + i),
+                });
+            }
         }
 
         // When a mark or an effect shows: at once for a real shot (its time is the real one: the shell is already there), after the ray's own
@@ -398,16 +549,21 @@ namespace ArmorFragments
 
         private static readonly Dictionary<PartScript, PitBuffer> Pits = new Dictionary<PartScript, PitBuffer>();
 
+        // A piece at least this heavy (kg) dents any plate it meets, marked or not: a core's pieces, a plug, a large chunk of spall.
+        private const float HeavyPieceKg = 0.05f;
+
         public static void OnFragment(PartScript part, bool passed, Vector3 point, Vector3 normalFacing, Vector3 direction,
-                                      float diameterMeters, float strength, float delay)
+                                      float diameterMeters, float strength, float delay, float massKg)
         {
             delay = RealTime(delay, false);
             if (!Visuals || part == null || part.Aircraft == null || part.Aircraft.LoadContext != CraftLoadContext.Flight) return;
 
-            // A fragment's pit is small and there are hundreds: it goes only on a plate that a shell has already marked. A plate that only a fragment
-            // touched is left as the game draws it (setting it up for a pit gave it a tile and switched it to the Lit material, and the atlas filled up
-            // with plates nobody could tell had been hit).
-            if (!AlreadyMarked(part)) return;
+            // A fragment's pit is small and there are hundreds: a light one goes only on a plate that a shell has already marked. A plate that
+            // only light fragments touched is left as the game draws it (setting it up for a pit gives it a tile and switches it to the Lit
+            // material, and the atlas would fill up with plates nobody could tell had been hit). A heavy piece (HeavyPieceKg) leaves a dent you
+            // can see, so it marks a plate of its own; a shot has only a few of them.
+            // A piece that went through leaves its small hole whatever the plate (holes are few: one per piece that got through).
+            if (!passed && massKg < HeavyPieceKg && !AlreadyMarked(part)) return;
             PlateInfo info = InfoOf(part);
             if (info == null) return;
 
@@ -420,13 +576,17 @@ namespace ArmorFragments
             float signedFacing;
             if (!ChooseAxis(info, normalLocal, out axis, out signedFacing)) return;   // an edge or a corner: it has no map
             PlateGeometry g = info.GeometryOf(axis);
-            Vector2 at = g.ToPlane(part.transform.InverseTransformPoint(point));
+            Vector3 local = part.transform.InverseTransformPoint(point);
+            Vector2 at = g.ToPlane(local);
+            bool hollow = IsHollow(g, info.ThicknessM);
             buffer.Delay = Mathf.Min(buffer.Delay, delay);
             buffer.Impacts.Add(new PlateImpact
             {
                 Kind = passed ? DamageKind.SmallHole : DamageKind.Pit,
                 Axis = axis,
                 Front = signedFacing > 0f,
+                Hollow = hollow,
+                Inside = hollow && OnFront(g, local) != signedFacing > 0f,
                 U = at.x, V = at.y,
                 Caliber = diameterMeters,
                 Strength = strength,
@@ -442,16 +602,18 @@ namespace ArmorFragments
             if (!States.TryGetValue(part, out state)) States[part] = state = new PlateState { Info = info };
 
             float caliber = Mathf.Max(impact.Caliber, 0.002f);
+            bool side = PlateSide(impact);
             switch (impact.Kind)
             {
                 case DamageKind.Blocked:
-                    AddDent(state, impact.Axis, impact.U, impact.V, caliber * (0.85f + 0.5f * impact.Strength), caliber * (0.08f + 0.32f * impact.Strength));
+                    AddDent(state, impact.Axis, side, impact.U, impact.V, caliber * (0.85f + 0.5f * impact.Strength), caliber * (0.08f + 0.32f * impact.Strength));
                     break;
 
                 case DamageKind.Penetrated:
                 {
-                    AddDent(state, impact.Axis, impact.U, impact.V, caliber * 0.85f, caliber * 0.10f);
-                    AddHole(state, impact.Axis, impact.Front, impact.U, impact.V, caliber * 0.5f);
+                    AddDent(state, impact.Axis, side, impact.U, impact.V, caliber * 0.85f, caliber * 0.10f);
+                    AddHole(state, impact.Axis, side, impact.U, impact.V, caliber * 0.5f);
+                    if (impact.Hollow) break;   // the block's other face is another plate
 
                     Vector2 dir = new Vector2(impact.DirU, impact.DirV);
                     dir = dir.sqrMagnitude < 0.0001f ? new Vector2(1f, 0f) : dir.normalized;
@@ -459,13 +621,26 @@ namespace ArmorFragments
                     AddHole(state, impact.Axis, !impact.Front, impact.U + dir.x * lateral, impact.V + dir.y * lateral, caliber * 0.5f * 1.15f);
                     break;
                 }
+
+                case DamageKind.BlastHole:
+                    AddHole(state, impact.Axis, side, impact.U, impact.V, caliber * 0.5f);
+                    if (!impact.Hollow) AddHole(state, impact.Axis, !impact.Front, impact.U, impact.V, caliber * 0.6f);
+                    break;
+
+                case DamageKind.BackDisc:   // the disc torn off its back
+                    AddDent(state, impact.Axis, side, impact.U, impact.V, caliber * 0.5f, impact.Depth, true);
+                    break;
+
+                case DamageKind.Scab:   // the layers torn off its back (a fifth of the plate from a version that did not say)
+                    AddDent(state, impact.Axis, side, impact.U, impact.V, caliber * 0.75f, impact.Depth > 0f ? impact.Depth : impact.Thickness * 0.2f, true);
+                    break;
             }
         }
 
-        private static void AddDent(PlateState state, int axis, float u, float v, float radius, float depth)
+        private static void AddDent(PlateState state, int axis, bool front, float u, float v, float radius, float depth, bool torn = false)
         {
             if (state.Dents.Count >= MaxRecords) state.Dents.RemoveAt(0);
-            state.Dents.Add(new Dent { Axis = axis, U = u, V = v, R = radius, D = depth });
+            state.Dents.Add(new Dent { Axis = axis, Front = front, Torn = torn, U = u, V = v, R = radius, D = depth });
         }
 
         private static void AddHole(PlateState state, int axis, bool front, float u, float v, float radius)
@@ -537,7 +712,8 @@ namespace ArmorFragments
                     job.SimQuality = quality;
                     job.AutoQuality = ArmorFragmentsPlugin.SimAutoQuality.Value;
                     job.TimeLimitMs = Mathf.RoundToInt(ArmorFragmentsPlugin.SimTimeLimit.Value * 1000f);
-                    job.ResistanceJPerM3 = ArmorFragmentsPlugin.ArmorResistance.Value * 1e7f;   // J per mm per cm2 -> J per m3
+                    // What a cubic meter of plate costs this shell (de Marre, as the energy model has it), so the simulation agrees with it.
+                    job.ResistanceJPerM3 = SimBridge.ResistanceFor(impacts[0], ArmorFragmentsPlugin.ArmorResistance.Value * 1e7f);
                     job.Threads = ArmorFragmentsPlugin.SimThreads.Value;
                     job.UseGpu = ArmorFragmentsPlugin.UseGpu.Value;
                     job.SimCracks = ArmorFragmentsPlugin.SimCracks.Value;
@@ -655,6 +831,40 @@ namespace ArmorFragments
             return maps;
         }
 
+        // ---- Made at the start of a flight ---------------------------------------------------------
+        //
+        // A vehicle's atlases (each 16 MB, made in a frame of its own) used to be made at its first hit, a stutter right when it counts. A vehicle
+        // with armor plates now has them made as its flight starts: PreloadDelay seconds after it loads (its meshes are settled by then), and
+        // the rest one a frame (WarmUp). Never at the cost of another vehicle's: when the most vehicles allowed already have theirs, it waits
+        // for its first hit as before. Each plate is still set up for marks at its first hit (that changes how it is drawn, and is quick).
+        private const float PreloadDelay = 1f;
+        private static readonly Dictionary<AircraftScript, float> PreloadAt = new Dictionary<AircraftScript, float>();
+
+        public static void QueuePreload(AircraftScript aircraft)
+        {
+            if (aircraft == null || !Visuals || PreloadAt.ContainsKey(aircraft)) return;
+            PreloadAt[aircraft] = Time.time + PreloadDelay;
+        }
+
+        private static void RunPreloads()
+        {
+            if (PreloadAt.Count == 0) return;
+            AircraftScript due = null;
+            bool found = false;
+            foreach (KeyValuePair<AircraftScript, float> pair in PreloadAt)
+                if (pair.Key == null || Time.time >= pair.Value) { due = pair.Key; found = true; break; }   // (a vehicle gone since compares to null)
+            if (!found) return;
+            PreloadAt.Remove(due);
+            if (due == null || due.LoadContext != CraftLoadContext.Flight || Vehicles.ContainsKey(due) || Refused.Contains(due)) return;
+            if (Vehicles.Count >= Mathf.Max(ArmorFragmentsPlugin.DamageMapsMaxVehicles.Value, 2)) return;
+
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            VehicleMaps maps = VehicleFor(due);
+            if (maps == null) return;
+            maps.Touched = true;   // the rest of its atlases come one a frame from now
+            ArmorFragmentsPlugin.Log.LogInfo("[PERF] damage maps of '" + due.name + "' made as its flight started: " + PerfMonitor.Since(started).ToString("F1") + " ms");
+        }
+
         // ---- Every frame ------------------------------------------------------------------------
 
         public static void Tick()
@@ -664,6 +874,7 @@ namespace ArmorFragments
             while (DamageWorker.Infos.TryDequeue(out message)) ArmorFragmentsPlugin.Log.LogInfo(message);
             ShedLoad();
             PerfMonitor.Lap("DMAP messages");
+            RunPreloads();
 
             // The atlases a hit vehicle will need are made one a frame, not all in the frame of its first impact.
             foreach (VehicleMaps vehicle in Vehicles.Values)
@@ -1010,6 +1221,7 @@ namespace ArmorFragments
             Holding.Clear();
             LitWanted.Clear();
             HoldingMeshes.Clear();
+            BackFace.Clear();        // the cracks in the plates' backs
             PartDecals.Shutdown();   // the decals on the other parts too
             Message = "Cleared";
         }
@@ -1145,7 +1357,10 @@ namespace ArmorFragments
                     plates++;
                 }
                 if (plates > 0)
+                {
                     ArmorFragmentsPlugin.Log.LogInfo("[DMAP] " + plates + " armor plate(s) of a group kept out of the mesh merge");
+                    PlateDamageMaps.QueuePreload(aircraft);
+                }
             }
             catch (Exception e)
             {

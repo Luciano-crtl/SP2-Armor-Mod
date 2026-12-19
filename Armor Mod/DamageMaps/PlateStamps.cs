@@ -13,6 +13,10 @@ namespace ArmorFragments
         SmallHole,   // a fragment went through
         Burst,       // a high-explosive shell went off on the plate: a wide, shallow dish
         Flex,        // a heavy blow somewhere nearby bent this plate a little: a broad, shallow dish (Caliber = its radius, Depth = how deep)
+        BlastHole,   // a charge blew the plate through: a ragged, torn hole (Caliber = its width), scorched in front, petals bent out behind
+        Scab,        // a charge's shock tore metal off the plate's back: a rough crater in front, a torn-out patch behind (Caliber = the shell's)
+        BlastBulge,  // a charge's shock bulged the plate's back: a rough crater in front, an uneven bulge behind
+        BackDisc,    // a stopped shell's push tore a disc off the plate's back: a ragged hollow behind only (Caliber = its width, Depth = how deep)
     }
 
     // What one stamp needs, in plate coordinates (meters).
@@ -24,11 +28,22 @@ namespace ArmorFragments
         public float U, V;         // where
         public float DirU, DirV;   // the shell's direction along the plate (for a ricochet: the way it bounced off)
         public float Angle;        // degrees from the normal (0 = head-on)
-        public float Depth;        // meters: only for Flex (how deep the dish is)
+        public float Depth;        // meters: for Flex, how deep the dish is; for a stopped HEAT jet, how deep its crater is (straight into the plate)
         public float Caliber;      // meters (a fragment: its diameter)
         public float Strength;     // 0..1: how hard the hit was compared with what the plate could take
         public float Thickness;    // meters
         public int Seed;
+        public float YawDeg;       // the penetrator's axis turned from its path (0 = straight)
+        public float PenLength;    // its length, meters
+
+        // The way a yawed penetrator's nose is turned, radians along the plate: any way round, by the seed (the same for every player).
+        public float YawAzimuth
+        {
+            get { return (((uint)Seed * 2654435761u) >> 16) % 360u * (Mathf.PI / 180f); }
+        }
+
+        public bool Hollow;        // a face of a hollow (per-face) block: the map's two faces are two plates, each with its back inside the block
+        public bool Inside;        // ... hit from inside the block: only the struck plate's outer surface (its back here) shows
 
         // What the simulation needs to play the impact (a shell's impact only; fragments do not use it).
         public float ShellMass;        // kg
@@ -38,6 +53,9 @@ namespace ArmorFragments
         public float KeptEnergy;       // ricochet: the share of its energy the shell keeps
         public float Deflection;       // degrees: how far the plate turns a shell that goes through it (the energy model's number)
         public ShellProfile Profile;   // the shape of the shell's nose (how the metal is pushed aside; whether it tears into petals or shears out a plug)
+        public bool ApCap;             // the shell has an AP cap (the slope effect: EnergyModel.SlopeMultiplier)
+        public bool Shattered;         // the shell broke up on the face: its pieces strike as a blunt mass, with a ragged rim and pits around
+        public bool HeatJet;           // a shaped charge's jet: a small clean hole with a fan of splash streaks around it (Caliber = the jet's width)
     }
 
     // The atlases a vehicle's plates are drawn into (one rectangle at a time).
@@ -189,34 +207,45 @@ namespace ArmorFragments
             float caliber = Mathf.Max(impact.Caliber, 0.002f);
             int entry = impact.Front ? 0 : 1;
             int exit = 1 - entry;
+            bool showEntry = !impact.Inside, showExit = ShowsBack(impact);
             float minPixel = 1.6f / Mathf.Min(cpu.PxU, cpu.PxV);   // nothing smaller than a pixel or two shows
 
             switch (impact.Kind)
             {
+                case DamageKind.Blocked when impact.Depth > 0f:
+                {
+                    // A stopped jet: a narrow crater as deep as it went (straight into the plate), and the back bulges if it nearly got through.
+                    float radius = Mathf.Max(caliber * 0.6f, minPixel);
+                    if (showEntry) Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius, impact.Depth, elong, dir, 0.25f);
+                    float reached = impact.Depth / Mathf.Max(impact.Thickness, 0.001f);
+                    if (reached > 0.6f)
+                        if (showExit) Bulge(cpu, cpu.Get(exit), impact.U, impact.V, caliber * 2f, caliber * 0.15f * Mathf.Clamp01((reached - 0.6f) / 0.4f), impact.Seed + 2);
+                    break;
+                }
                 case DamageKind.Blocked:
                 {
                     float radius = Mathf.Max(caliber * 0.5f * (0.85f + 0.5f * strength), minPixel);
-                    Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius, caliber * (0.08f + 0.32f * strength), elong, dir, 0.22f);
+                    if (showEntry) Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius, caliber * (0.08f + 0.32f * strength), elong, dir, 0.22f);
                     break;
                 }
                 case DamageKind.Penetrated:
                 {
                     float hole = Mathf.Max(caliber * 0.5f, minPixel);
-                    Bowl(cpu, cpu.Get(entry), impact.U, impact.V, hole * 1.7f, caliber * 0.10f, elong, dir, 0.25f);
-                    Hole(cpu, cpu.Get(entry), impact.U, impact.V, hole, elong, dir, 0.10f, impact.Seed);
+                    if (showEntry) Bowl(cpu, cpu.Get(entry), impact.U, impact.V, hole * 1.7f, caliber * 0.10f, elong, dir, 0.25f);
+                    if (showEntry) Hole(cpu, cpu.Get(entry), impact.U, impact.V, hole, elong, dir, 0.10f, impact.Seed);
 
                     // The shell comes out the back, further along its way by thickness x tan(angle), and tears the metal.
                     float lateral = Mathf.Min(impact.Thickness * Mathf.Tan(angle), 0.6f);
                     float exitU = impact.U + dir.x * lateral;
                     float exitV = impact.V + dir.y * lateral;
-                    Hole(cpu, cpu.Get(exit), exitU, exitV, hole * 1.15f, 1f + 0.6f * (elong - 1f), dir, 0.30f, impact.Seed + 1);
-                    Bulge(cpu, cpu.Get(exit), exitU, exitV, hole * 2.4f, caliber * (0.10f + 0.15f * strength), impact.Seed + 2);
+                    if (showExit) Hole(cpu, cpu.Get(exit), exitU, exitV, hole * 1.15f, 1f + 0.6f * (elong - 1f), dir, 0.30f, impact.Seed + 1);
+                    if (showExit) Bulge(cpu, cpu.Get(exit), exitU, exitV, hole * 2.4f, caliber * (0.10f + 0.15f * strength), impact.Seed + 2);
                     break;
                 }
                 case DamageKind.Ricochet:
                 {
                     float length = Mathf.Clamp(caliber * (1.5f + 8f * (impact.Angle / 90f) * (impact.Angle / 90f)), 0.02f, 1f);
-                    Streak(cpu, cpu.Get(entry), impact.U, impact.V, impact.U + dir.x * length, impact.V + dir.y * length,
+                    if (showEntry) Streak(cpu, cpu.Get(entry), impact.U, impact.V, impact.U + dir.x * length, impact.V + dir.y * length,
                            Mathf.Max(caliber * 0.5f, minPixel), caliber * (0.05f + 0.12f * strength));
                     break;
                 }
@@ -224,25 +253,62 @@ namespace ArmorFragments
                 {
                     // A shell that goes off on the plate dishes it over a wide area (the blast, not a point): wide, shallow, with a low rim.
                     float radius = Mathf.Max(caliber * (0.9f + 0.7f * strength), minPixel);
-                    Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius, caliber * (0.03f + 0.07f * strength), elong, dir, 0.18f);
+                    if (showEntry) Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius, caliber * (0.03f + 0.07f * strength), elong, dir, 0.18f);
                     break;
                 }
                 case DamageKind.Pit:
                 {
                     float radius = Mathf.Max(caliber * 0.65f, minPixel);
-                    Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius, caliber * (0.15f + 0.35f * strength), 1f, dir, 0.3f);
+                    if (showEntry) Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius, caliber * (0.15f + 0.35f * strength), 1f, dir, 0.3f);
+                    break;
+                }
+                case DamageKind.BlastHole:
+                {
+                    // Blown through: a rough dish around a torn hole in front, the hole bigger and more ragged behind, its petals pushed out.
+                    float hole = Mathf.Max(caliber * 0.5f, minPixel);
+                    if (showEntry) RaggedBowl(cpu, cpu.Get(entry), impact.U, impact.V, hole * 1.9f, Mathf.Min(caliber * 0.12f, impact.Thickness * 0.5f), 0.45f, impact.Seed);
+                    if (showEntry) Hole(cpu, cpu.Get(entry), impact.U, impact.V, hole, 1f, dir, 0.45f, impact.Seed);
+                    if (showExit) Hole(cpu, cpu.Get(exit), impact.U, impact.V, hole * 1.2f, 1f, dir, 0.6f, impact.Seed + 1);
+                    if (showExit) Bulge(cpu, cpu.Get(exit), impact.U, impact.V, hole * 2.2f, caliber * (0.08f + 0.10f * strength), impact.Seed + 2);
+                    break;
+                }
+                case DamageKind.Scab:
+                {
+                    // Scabbed: a rough crater in front; behind, a torn-out patch (a ragged hollow as deep as the scab was thick).
+                    float radius = Mathf.Max(caliber * 0.75f, minPixel);
+                    if (showEntry) RaggedBowl(cpu, cpu.Get(entry), impact.U, impact.V, radius * 1.3f, Mathf.Min(caliber * (0.04f + 0.06f * strength), impact.Thickness * 0.3f),
+                               0.40f, impact.Seed);
+                    if (showExit) RaggedBowl(cpu, cpu.Get(exit), impact.U, impact.V, radius, impact.Depth > 0f ? Mathf.Min(impact.Depth, impact.Thickness * 0.9f) : impact.Thickness * 0.2f, 0.55f, impact.Seed + 1);
+                    break;
+                }
+                case DamageKind.BackDisc:
+                {
+                    // A disc torn off the back: a ragged hollow as wide and deep as the disc (the front keeps the shell's own dent).
+                    float radius = Mathf.Max(caliber * 0.5f, minPixel);
+                    if (showExit) RaggedBowl(cpu, cpu.Get(exit), impact.U, impact.V, radius, Mathf.Min(Mathf.Max(impact.Depth, 0.0005f), impact.Thickness * 0.9f),
+                               0.55f, impact.Seed + 1);
+                    break;
+                }
+                case DamageKind.BlastBulge:
+                {
+                    // Bulged: a rough crater in front, an uneven swelling behind.
+                    float radius = Mathf.Max(caliber * 0.75f, minPixel);
+                    if (showEntry) RaggedBowl(cpu, cpu.Get(entry), impact.U, impact.V, radius * 1.3f, Mathf.Min(caliber * (0.03f + 0.04f * strength), impact.Thickness * 0.2f),
+                               0.40f, impact.Seed);
+                    if (showExit) Bulge(cpu, cpu.Get(exit), impact.U, impact.V, radius * 1.4f, Mathf.Min(caliber * (0.02f + 0.06f * strength), impact.Thickness * 0.3f), impact.Seed + 1);
                     break;
                 }
                 case DamageKind.SmallHole:
                 {
                     float radius = Mathf.Max(caliber * 0.5f, minPixel);
-                    Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius * 1.6f, caliber * 0.12f, 1f, dir, 0.25f);
-                    Hole(cpu, cpu.Get(entry), impact.U, impact.V, radius, 1f, dir, 0.15f, impact.Seed);
-                    Hole(cpu, cpu.Get(exit), impact.U, impact.V, radius * 1.1f, 1f, dir, 0.25f, impact.Seed + 1);
+                    if (showEntry) Bowl(cpu, cpu.Get(entry), impact.U, impact.V, radius * 1.6f, caliber * 0.12f, 1f, dir, 0.25f);
+                    if (showEntry) Hole(cpu, cpu.Get(entry), impact.U, impact.V, radius, 1f, dir, 0.15f, impact.Seed);
+                    if (showExit) Hole(cpu, cpu.Get(exit), impact.U, impact.V, radius * 1.1f, 1f, dir, 0.25f, impact.Seed + 1);
                     break;
                 }
             }
             AddOblique(cpu, impact);
+            AddYawGouge(cpu, impact);
             if (flex) AddFlex(cpu, impact);
             LimitDepth(cpu, impact.Thickness, impact.Caliber);
             PaintImpact(cpu, impact);
@@ -277,6 +343,41 @@ namespace ArmorFragments
             Streak(c, c.Get(impact.Front ? 0 : 1), u0, v0, u1, v1, Mathf.Max(caliber * 0.5f, 1.6f / Mathf.Min(c.PxU, c.PxV)), caliber * (0.02f + 0.05f * strength) * t);
         }
 
+        // A yawed penetrator does not leave a round hole: its side and tail slap the face in a slot as long as its length reaches sideways
+        // (length x sin(yaw)), deepest by the hole. False when that is too short to show. (The quick marks; the impact simulation pushes
+        // the metal aside with the turned shell itself, ImpactSim.PushOne.)
+        private static bool YawSpan(PlateImpact impact, out float u1, out float v1)
+        {
+            u1 = v1 = 0f;
+            if (impact.Kind != DamageKind.Blocked && impact.Kind != DamageKind.Penetrated) return false;
+            if (impact.Inside || impact.YawDeg <= 0f) return false;
+            float reach = impact.PenLength * Mathf.Sin(Mathf.Min(impact.YawDeg, 90f) * Mathf.Deg2Rad);
+            if (reach < Mathf.Max(impact.Caliber, 0.002f) * 0.25f) return false;
+            float phi = impact.YawAzimuth;
+            u1 = impact.U - Mathf.Cos(phi) * reach;
+            v1 = impact.V - Mathf.Sin(phi) * reach;
+            return true;
+        }
+
+        public static void AddYawGouge(PlateCpu c, PlateImpact impact)
+        {
+            float u1, v1;
+            if (!YawSpan(impact, out u1, out v1)) return;
+            float caliber = Mathf.Max(impact.Caliber, 0.002f);
+            float depth = caliber * (0.10f + 0.15f * Mathf.Clamp01(impact.Strength));
+            float width = Mathf.Max(caliber * 0.45f, 1.6f / Mathf.Min(c.PxU, c.PxV));
+            PlateCpu.Face face = c.Get(impact.Front ? 0 : 1);
+            Streak(c, face, impact.U, impact.V, u1, v1, width, depth);
+            Streak(c, face, impact.U, impact.V, (impact.U + u1) * 0.5f, (impact.V + v1) * 0.5f, width * 1.15f, depth);
+        }
+
+        // The slot's paint: rubbed off to the steel.
+        private static void YawScrape(PlateCpu c, PlateCpu.Face f, PlateImpact impact, float caliber, float strength)
+        {
+            float u1, v1;
+            if (YawSpan(impact, out u1, out v1)) Scrape(c, f, impact.U, impact.V, u1, v1, caliber, strength, impact.Seed + 5);
+        }
+
         // ---- Flexing: a heavy blow bends the whole plate a little ----
 
         public static float FlexScale = 1f;   // 0 = off (the setting); read by the worker, written by the main thread
@@ -308,8 +409,15 @@ namespace ArmorFragments
             if (depth < 0.0002f || radius <= 0f) return;
 
             int entry = impact.Front ? 0 : 1;
-            Dish(c, c.Get(entry), impact.U, impact.V, radius, -depth);
-            Dish(c, c.Get(1 - entry), impact.U, impact.V, radius, depth * 0.6f);
+            if (!impact.Inside) Dish(c, c.Get(entry), impact.U, impact.V, radius, -depth);
+            if (ShowsBack(impact)) Dish(c, c.Get(1 - entry), impact.U, impact.V, radius, depth * 0.6f);
+        }
+
+        // Does the back of the struck plate show on the map's other face? Not on a hollow block hit from outside: that plate's back is
+        // inside the block, and the map's other face is the block's far side. Hit from inside, the back is all that shows.
+        private static bool ShowsBack(PlateImpact impact)
+        {
+            return !impact.Hollow || impact.Inside;
         }
 
         // A smooth dish: 'height' at the middle, falling to nothing at the radius, with no rim.
@@ -346,6 +454,7 @@ namespace ArmorFragments
             float caliber = Mathf.Max(impact.Caliber, 0.002f);
             float strength = Mathf.Clamp01(impact.Strength);
             int entry = impact.Front ? 0 : 1, exit = 1 - entry;
+            bool showEntry = !impact.Inside, showExit = ShowsBack(impact);
             float angle = Mathf.Clamp(impact.Angle, 0f, 85f) * Mathf.Deg2Rad;
             // A slanted hit digs and scorches an oval along the shell's way (the same stretch as the dent: Apply's 'elong').
             float elong = Mathf.Clamp(1f / Mathf.Max(Mathf.Cos(angle), 0.25f), 1f, 4f);
@@ -353,20 +462,22 @@ namespace ArmorFragments
             switch (impact.Kind)
             {
                 case DamageKind.Blocked:
-                    Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.6f, 0.30f + 0.40f * strength, caliber * (0.55f + 0.30f * strength), 1f, impact.Seed, elong, dir);
-                    FollowShape(cpu, cpu.Get(entry), caliber, impact.Seed);
-                    ObliqueScrape(cpu, cpu.Get(entry), impact, caliber, strength);
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.6f, 0.08f + 0.12f * strength, caliber * (0.55f + 0.30f * strength), 1f, impact.Seed, elong, dir);
+                    if (showEntry) FollowShape(cpu, cpu.Get(entry), caliber, impact.Seed);
+                    if (showEntry) ObliqueScrape(cpu, cpu.Get(entry), impact, caliber, strength);
+                    if (showEntry) YawScrape(cpu, cpu.Get(entry), impact, caliber, strength);
                     break;
                 case DamageKind.Penetrated:
                 {
-                    Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.8f, 0.40f + 0.30f * strength, caliber * 0.90f, 1f, impact.Seed, elong, dir);
-                    // The way out is the hotter side: the shell and the torn metal leave it black, and the paint flakes round the hole.
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.8f, 0.12f + 0.13f * strength, caliber * 0.90f, 1f, impact.Seed, elong, dir);
+                    // The paint scorches where the steel was heated: a light ring where the shell went in; the way out, hotter, darker, and the paint flakes round the hole.
                     float lateral = Mathf.Min(impact.Thickness * Mathf.Tan(angle), 0.6f);
                     float elongOut = 1f + 0.6f * (elong - 1f);
-                    Splash(cpu, cpu.Get(exit), impact.U + dir.x * lateral, impact.V + dir.y * lateral, caliber * 1.5f, 0.65f + 0.30f * strength, caliber * 0.80f, 1f, impact.Seed + 1, elongOut, dir);
-                    FollowShape(cpu, cpu.Get(entry), caliber, impact.Seed);
-                    FollowShape(cpu, cpu.Get(exit), caliber, impact.Seed + 1);
-                    ObliqueScrape(cpu, cpu.Get(entry), impact, caliber, strength);
+                    if (showExit) Splash(cpu, cpu.Get(exit), impact.U + dir.x * lateral, impact.V + dir.y * lateral, caliber * 1.5f, 0.25f + 0.20f * strength, caliber * 0.80f, 1f, impact.Seed + 1, elongOut, dir);
+                    if (showEntry) FollowShape(cpu, cpu.Get(entry), caliber, impact.Seed);
+                    if (showExit) FollowShape(cpu, cpu.Get(exit), caliber, impact.Seed + 1);
+                    if (showEntry) ObliqueScrape(cpu, cpu.Get(entry), impact, caliber, strength);
+                    if (showEntry) YawScrape(cpu, cpu.Get(entry), impact, caliber, strength);
                     break;
                 }
                 case DamageKind.Ricochet:
@@ -375,21 +486,37 @@ namespace ArmorFragments
                     // widest where it touched and thinning out as it lifted away; scorched and chipped where it hit, and a dark smear where it left.
                     float length = Mathf.Clamp(caliber * (1.5f + 8f * (impact.Angle / 90f) * (impact.Angle / 90f)), 0.02f, 1f);
                     float endU = impact.U + dir.x * length, endV = impact.V + dir.y * length;
-                    Scrape(cpu, cpu.Get(entry), impact.U, impact.V, endU, endV, caliber, strength, impact.Seed);
-                    Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.1f, 0.30f + 0.30f * strength, caliber * 0.8f, 1f, impact.Seed + 2);
-                    Splash(cpu, cpu.Get(entry), endU, endV, caliber * 0.8f, 0.22f, 0f, 0f, impact.Seed + 3);
+                    if (showEntry) Scrape(cpu, cpu.Get(entry), impact.U, impact.V, endU, endV, caliber, strength, impact.Seed);
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.1f, 0.30f + 0.30f * strength, caliber * 0.8f, 1f, impact.Seed + 2);
+                    if (showEntry) Splash(cpu, cpu.Get(entry), endU, endV, caliber * 0.8f, 0.22f, 0f, 0f, impact.Seed + 3);
                     break;
                 }
                 case DamageKind.Burst:
                     // The blast scorches a wide area and blows some of the paint off in its middle.
-                    Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 2.4f, 0.50f + 0.30f * strength, caliber * 1.2f, 0.55f, impact.Seed);
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 2.4f, 0.50f + 0.30f * strength, caliber * 1.2f, 0.55f, impact.Seed);
                     break;
                 case DamageKind.Pit:
-                    Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.0f, 0f, caliber * 1.1f, 1f, impact.Seed);
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.0f, 0f, caliber * 1.1f, 1f, impact.Seed);
+                    break;
+                case DamageKind.BlastHole:
+                    // Heavy soot in front and the paint blown off around the hole; behind, scorched torn metal.
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 2.0f, 0.85f, caliber * 1.6f, 1f, impact.Seed);
+                    if (showExit) Splash(cpu, cpu.Get(exit), impact.U, impact.V, caliber * 1.4f, 0.60f, caliber * 1.4f, 1f, impact.Seed + 1);
+                    break;
+                case DamageKind.Scab:
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 2.0f, 0.60f + 0.25f * strength, caliber * 1.2f, 0.7f, impact.Seed);
+                    if (showExit) Splash(cpu, cpu.Get(exit), impact.U, impact.V, caliber * 1.0f, 0.15f, caliber * 1.0f, 1f, impact.Seed + 1);   // bright torn steel
+                    break;
+                case DamageKind.BackDisc:
+                    if (showExit) Splash(cpu, cpu.Get(exit), impact.U, impact.V, caliber * 0.6f, 0.15f, caliber * 0.6f, 1f, impact.Seed + 1);   // bright torn steel
+                    break;
+                case DamageKind.BlastBulge:
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 2.0f, 0.55f + 0.25f * strength, caliber * 1.1f, 0.6f, impact.Seed);
+                    if (showExit) Splash(cpu, cpu.Get(exit), impact.U, impact.V, caliber * 1.2f, 0f, caliber * 0.9f, 0.5f, impact.Seed + 1);     // paint cracked off the bulge
                     break;
                 case DamageKind.SmallHole:
-                    Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.0f, 0.15f, caliber * 1.3f, 1f, impact.Seed);
-                    Splash(cpu, cpu.Get(exit), impact.U, impact.V, caliber * 1.0f, 0.25f, caliber * 1.3f, 1f, impact.Seed + 1);
+                    if (showEntry) Splash(cpu, cpu.Get(entry), impact.U, impact.V, caliber * 1.0f, 0.15f, caliber * 1.3f, 1f, impact.Seed);
+                    if (showExit) Splash(cpu, cpu.Get(exit), impact.U, impact.V, caliber * 1.0f, 0.25f, caliber * 1.3f, 1f, impact.Seed + 1);
                     break;
             }
         }
@@ -693,6 +820,37 @@ namespace ArmorFragments
                     }
                     float ring = (rho - 1.18f) / 0.16f;
                     h += rim * depth * Mathf.Exp(-ring * ring);
+                    f.Height[y * c.Width + x] += h;
+                }
+            }
+            Dirty(f, x0, y0, x1, y1, false);
+        }
+
+        // A blast crater: a shallow hollow whose edge wanders ('irregular': how far, as a share of the radius) and whose floor is rough.
+        private static void RaggedBowl(PlateCpu c, PlateCpu.Face f, float cu, float cv, float radius, float depth, float irregular, int seed)
+        {
+            float extent = radius * (1f + irregular) * 1.4f;
+            int x0, y0, x1, y1;
+            if (!Region(c, cu, cv, extent, out x0, out y0, out x1, out y1)) return;
+
+            for (int y = y0; y < y1; y++)
+            {
+                for (int x = x0; x < x1; x++)
+                {
+                    float dx = (x + 0.5f - PlateCpu.Border) / c.PxU - cu;
+                    float dy = (y + 0.5f - PlateCpu.Border) / c.PxV - cv;
+                    float edge = radius * (1f + irregular * Noise(Mathf.Atan2(dy, dx), seed));
+                    float rho = Mathf.Sqrt(dx * dx + dy * dy) / Mathf.Max(edge, 1e-5f);
+                    if (rho >= 1.25f) continue;
+                    float h = 0f;
+                    if (rho < 1f)
+                    {
+                        float bowl = 1f - rho * rho;
+                        float rough = 0.75f + 0.5f * ValueNoise(x * 0.35f, y * 0.35f, seed + 3);
+                        h = -depth * bowl * rough;
+                    }
+                    float ring = (rho - 1.08f) / 0.12f;
+                    h += 0.15f * depth * Mathf.Exp(-ring * ring);
                     f.Height[y * c.Width + x] += h;
                 }
             }

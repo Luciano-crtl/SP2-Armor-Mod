@@ -129,6 +129,7 @@ namespace ArmorFragments.UI
             Widget row = Parent.Context.CreateWidgetFromTemplate("control-spinner-input-label", Parent, attributes);
             TMPro.TMP_InputField field = row != null ? row.GetComponentInChildren<TMPro.TMP_InputField>(true) : null;
             if (field == null) return null;
+            RedrawWhenShown.On(row);
             field.text = value ?? "";
             field.characterLimit = maxLength;
             string typedFrom = field.text;
@@ -147,7 +148,9 @@ namespace ArmorFragments.UI
                                     float value, string unit, Func<float, string> format,
                                     Action<float> changed, Action<float> released)
         {
-            SliderControl control = new SliderControl(Template("control-slider-text", label, tooltip, unit ?? ""));
+            Widget row = Template("control-slider-text", label, tooltip, unit ?? "");
+            RedrawWhenShown.On(row);
+            SliderControl control = new SliderControl(row);
             control.LabelText = label;
             control.SetRange(min, max, steps);
             control.ValueFormatter = format;
@@ -169,6 +172,28 @@ namespace ArmorFragments.UI
                 }
             }
             return control;
+        }
+
+        // A choice from a list, as the game's own dropdown row ("control-dropdown", as its part properties pick an input): the label, and a
+        // box that opens a scrollable list of the options. changed gets the index picked.
+        public void Choice(string label, string tooltip, IList<string> options, int selected, Action<int> changed)
+        {
+            if (options == null || options.Count == 0) return;
+            int current = Math.Max(0, Math.Min(selected, options.Count - 1));
+            Widget row = Template("control-dropdown", label, tooltip);
+            if (row == null) return;
+            TextWidget labelText = row.FindWidget<TextWidget>("label-text");
+            if (labelText != null) labelText.Text = label;
+            Assets.Scripts.UI.DropdownScript dropdown = row.GetComponentInChildren<Assets.Scripts.UI.DropdownScript>(true);
+            if (dropdown == null) return;
+            List<Assets.Scripts.UI.DropdownOption> list = new List<Assets.Scripts.UI.DropdownOption>();
+            for (int i = 0; i < options.Count; i++) list.Add(new Assets.Scripts.UI.DropdownOption(i.ToString(), options[i]));
+            dropdown.SetOptions(list);
+            dropdown.SelectedId = current.ToString();   // set before listening, so it doesn't count as a change
+            dropdown.ValueChanged += (int index, Assets.Scripts.UI.DropdownOption option) =>
+            {
+                if (index >= 0 && index < options.Count && index != current) Run(() => changed(index));
+            };
         }
 
         // A row of buttons side by side. The one at `selected` (if any) is drawn as picked, in the game's blue
