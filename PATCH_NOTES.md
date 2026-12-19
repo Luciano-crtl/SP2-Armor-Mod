@@ -1,3 +1,21 @@
+# Shell rework
+
+0.14.0 (by Jakniphe)
+
+Shells (cannons with the mod's settings)
+- New Shell panel beside the part properties: type (AP / HE, HEAT, APCR / HVAP, HESH, Sabot), era, length, caps, filler, fuze and core material. Each type lists only the eras and materials that existed for it. A graph and a table show what the shell beats at each range and angle.
+- Shells slow down in the air by their shape, width and weight, so penetration falls with range.
+- New penetration rules, fitted to historical records: shells can shatter, ricochet or skid off, and slope and thin plates count as they should.
+- HEAT jets, HESH that breaks steel off the back of a plate, sub-caliber cores, and sabot rounds (a short penetrator is APDS, a long one APFSDS).
+
+Damage
+- HE against armor can breach the plate, break steel off its back, bulge it or hurt what is near with blast pressure. Armor shields what is behind it.
+- Plate backs keep their damage: later hits on a cracked, dented or scabbed spot need less.
+- Shells that arrive turned get through less and leave longer holes. Shells tumble after a ricochet, and a slanted plate tips a short shell.
+
+Multiplayer
+- Players on an older version of the mod do not see the new marks: everyone should update.
+
 # Cannon smoke
 
 0.13.1

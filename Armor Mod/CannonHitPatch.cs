@@ -26,10 +26,20 @@ namespace ArmorFragments
                                    out bool __state)
         {
             __state = false;
-            if (collision.contactCount == 0) return;
+            FrameWatch.Hit();
+            if (collision.contactCount == 0)
+            {
+                ArmorFragmentsPlugin.Log.LogInfo("[SHOT] shell " + __instance.GetInstanceID() + " touched '" +
+                    (collision.collider != null ? collision.collider.name : "?") + "' with no contact point: not resolved");
+                return;
+            }
 
             ContactPoint contact = collision.GetContact(0);
-            if (contact.otherCollider == null) return;
+            if (contact.otherCollider == null)
+            {
+                ArmorFragmentsPlugin.Log.LogInfo("[SHOT] shell " + __instance.GetInstanceID() + " touched something with no collider: not resolved");
+                return;
+            }
 
             // A crew member on the way to this surface, in the same physics step (crew have no colliders): he is
             // what the shell meets first.
@@ -81,9 +91,10 @@ namespace ArmorFragments
                 "Shell hit part '" + part.Part.Name + "' at " +
                 speed.ToString("F0") + " m/s, angle " + angle.ToString("F0") + " deg, energy " +
                 EnergyModel.Kilojoules(shell.Energy) + " (mass " + shell.Mass.ToString("F2") +
-                ", caliber " + shell.CaliberMm.ToString("F0") + " mm, " + Ammunition.NameOf(shell.Kind) +
+                ", caliber " + shell.CaliberMm.ToString("F0") + " mm, " + (shell.Hesh ? "HESH" : Ammunition.NameOf(shell.Kind)) +
                 (shell.HasFuse ? ", fuse " + shell.FuseLeft.ToString("F2") + " m" : "") +
-                (shell.Explosive ? ", filler " + (shell.FillerFraction * 100f).ToString("F1") + " %" : "") + ")");
+                (shell.Explosive ? ", filler " + (shell.FillerFraction * 100f).ToString("F1") + " %" : "") +
+                (shell.YawDeg > 0.05f ? ", axis yawed " + shell.YawDeg.ToString("F1") + " deg: " + YawText(shell) : "") + ")");
 
             if (!Handled.Add(__instance.GetInstanceID()))
             {
@@ -146,7 +157,16 @@ namespace ArmorFragments
 
                 if (armor == null)
                 {
-                    if (shell.Kind == AmmoKind.HE)
+                    if (shell.Heat && !shell.JetFormed)
+                    {
+                        // A HEAT shell's nose fuze sets the charge off on whatever it touches: the body bursts there and the jet goes on
+                        // along the shell's line, through the part and whatever is behind it.
+                        if (ArmorFragmentsPlugin.ApplyDamage.Value)
+                            PartDecals.Burst(part, point, direction, normal, shell.CaliberMm, Mathf.Clamp01(shell.FillerFraction * 6f));
+                        BurstOnPart(shell, speed, point, direction, normal, angle, "its nose fuze set off the shaped charge on a part");
+                        ContinueAsBallisticRay(part, cannon, HeatJet.Form(shell, point), point, direction);
+                    }
+                    else if (shell.Kind == AmmoKind.HE)
                     {
                         // An explosive shell without a fuse bursts on the first thing it touches.
                         if (ArmorFragmentsPlugin.ApplyDamage.Value)
@@ -233,6 +253,19 @@ namespace ArmorFragments
         // Mass: the shell's own Rigidbody (the game sets it from the cannon's projectile volume).
         // Caliber: from the cannon that fired it; if that cannon is gone, from the shell's own size
         // (the game scales the shell to half the cannon's diameter, and caliber = scale x 1000 mm).
+        // What the yaw costs: an eroding rod by the measured curve (EnergyModel.YawPenetrationShare), anything else by how wide it strikes.
+        private static string YawText(ShellInfo shell)
+        {
+            if (shell.LongRod || (shell.Core && CoreMaterials.Eroding(shell.CoreMat)))
+            {
+                float ld = shell.PenLengthMm / Mathf.Max(shell.CoreCaliberMm, 0.1f);
+                return "L/D " + ld.ToString("F0") + ", critical yaw " + EnergyModel.CriticalYawDeg(ld, shell.Speed).ToString("F1") + " deg, keeps " +
+                       (EnergyModel.YawPenetrationShare(shell.YawDeg, ld, shell.Speed) * 100f).ToString("F0") + "% of its penetration";
+            }
+            return "its ballistic limit x" + EnergyModel.RigidYawLimitRise(shell.YawDeg).ToString("F2") + ", keeps " +
+                   (EnergyModel.RigidYawShare(shell.YawDeg) * 100f).ToString("F0") + "% of its penetration";
+        }
+
         private static ShellInfo BuildShell(CannonProjectileScript projectile, CannonScript cannonScript,
                                             CannonTag cannonTag, float speed)
         {
@@ -240,30 +273,30 @@ namespace ArmorFragments
 
             float caliber = projectile.transform.localScale.x * 1000f;
             bool explosive = ProjectileIsExplosive(projectile);   // if the cannon is gone, from the shell itself
+            CannonData data = null;
             if (cannonScript != null && cannonScript.PartScript != null)
             {
                 foreach (PartModifierData modifier in cannonScript.PartScript.Part.Modifiers)
                 {
-                    CannonData data = modifier as CannonData;
-                    if (data != null)
-                    {
-                        caliber = data.CaliberInMilimeters;
-                        // The game's own 'Projectile Type' setting of the cannon: Basic or Explosive.
-                        explosive = data.AmmoType == CannonData.ProjectileType.Explosive;
-                        break;
-                    }
+                    data = modifier as CannonData;
+                    if (data != null) break;
                 }
             }
 
             ShellInfo shell = new ShellInfo
             {
-                Mass = body != null ? body.mass / GameMassScale : 1f,   // kilograms
+                // Kilograms. A mod cannon's shell had its designed mass set when it was fired (ShellDrag).
+                Mass = body != null ? body.mass / GameMassScale : 1f,
                 Speed = speed,
-                CaliberMm = caliber,
-                Hardness = cannonTag != null ? cannonTag.ShellHardness : ArmorFragmentsPlugin.DefaultShellHardness.Value,
+                CaliberMm = data != null ? data.CaliberInMilimeters : caliber,
             };
-            // Explosive or not, its fuse and its filler (from the cannon's [CAN] tag and the settings).
-            Ammunition.Configure(ref shell, explosive, cannonTag);
+            // Its kind, fuze, filler and casing: the cannon's shell design (the game's own shell for a cannon without a tag).
+            if (data != null)
+            {
+                ShellDesign.Of(data, cannonTag).Configure(ref shell);
+                shell.YawDeg = ArmorFragmentsPlugin.TestYaw.Value;   // the yaw test (0 in normal play)
+            }
+            else Ammunition.Configure(ref shell, explosive, cannonTag);
             return shell;
         }
 

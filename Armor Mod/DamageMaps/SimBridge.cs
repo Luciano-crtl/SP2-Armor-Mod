@@ -15,6 +15,29 @@ namespace ArmorFragments
             return impact.ShellMass > 0f && impact.Speed > 1f && impact.Caliber > 0f;
         }
 
+        // What a cubic meter of this plate costs this shell in the simulation, so that it agrees with the energy model about whether the
+        // shell gets through: the energy the model has the plate take (EnergyModel.ArmorAbsorption), spread over the plug the
+        // shell pushes out (its cross-section x the plate along its path). 'fallback' when the impact says too little.
+        public static float ResistanceFor(PlateImpact impact, float fallback)
+        {
+            if (impact.ShellMass <= 0f || impact.Speed <= 1f || impact.Caliber <= 0f || impact.Thickness <= 0f) return fallback;
+            float caliberMm = impact.Caliber * 1000f;
+            float slant = Mathf.Max(Mathf.Cos(impact.Angle * Mathf.Deg2Rad), 0.1f);
+            float alongMm = impact.Thickness * 1000f / slant;
+            ArmorTag plate = new ArmorTag
+            {
+                Thickness = impact.Thickness * 1000f,
+                HardnessBhn = impact.PlateHardness / 100f * ArmorMaterial.ReferenceBhn,
+                Quality = ArmorMaterial.DefaultPlateQuality,
+            };
+            ShellInfo shell = new ShellInfo { Mass = impact.ShellMass, Speed = impact.Speed, CaliberMm = caliberMm, ApCap = impact.ApCap,
+                                              YawDeg = impact.YawDeg, PenLengthMm = impact.PenLength * 1000f };   // a yawed shell digs less deep
+            float resistingMm;
+            float absorbed = EnergyModel.ArmorAbsorption(plate, shell, impact.Angle, out resistingMm);
+            float plugM3 = Mathf.PI * 0.25f * impact.Caliber * impact.Caliber * alongMm / 1000f;
+            return plugM3 > 1e-9f ? Mathf.Max(absorbed / plugM3, 1f) : fallback;
+        }
+
         public static ImpactSimInput InputFor(PlateImpact impact, int quality, int timeLimitMs, float resistanceJPerM3)
         {
             return new ImpactSimInput
@@ -35,6 +58,9 @@ namespace ArmorFragments
                 EnergyScale = 1f,
                 Quality = quality,
                 Seed = impact.Seed,
+                YawDeg = impact.YawDeg,
+                YawAzimuth = impact.YawAzimuth,
+                LengthM = impact.PenLength,
                 Profile = impact.Profile,
                 TimeLimitMs = timeLimitMs,
             };
@@ -50,14 +76,18 @@ namespace ArmorFragments
             return true;
         }
 
+        private const float FadeFrom = 0.6f;   // of the patch's half width: the heights start fading out here (Apply)
+
         // Lays the simulation's grid into the plate's face tiles: the front's heights on the face the shell hit, the back's on
-        // the other face, and the holes through both. The grid is coarser than the tile's pixels, so it is sampled smoothly.
+        // the other face, and the holes through both. On a hollow block the map's two faces are two plates: only the struck plate's outer
+        // surface is laid (its front, or its back for a hit from inside). The grid is coarser than the tile's pixels, so it is sampled smoothly.
         //   cracks:      the torn links make thin grooves in the surfaces
         //   smoothEdges: the edge of a hole follows where the material runs out between the columns, a little ragged, not the columns' square steps
         public static void Apply(PlateCpu cpu, PlateImpact impact, ImpactSimResult sim, bool cracks = true, bool smoothEdges = true)
         {
             int entry = impact.Front ? 0 : 1;
             PlateCpu.Face faceIn = cpu.Get(entry), faceOut = cpu.Get(1 - entry);
+            bool showIn = !impact.Inside, showOut = !impact.Hollow || impact.Inside;
 
             float half = sim.Size * 0.5f;
             int x0 = Mathf.Max(PlateCpu.Border, Mathf.FloorToInt(PlateCpu.Border + (impact.U - half) * cpu.PxU));
@@ -81,6 +111,12 @@ namespace ArmorFragments
             float plug = through ? PlugShare(impact) : 0.5f;
             float petalAmount = Mathf.Clamp01((0.5f - plug) * 2f), plugAmount = Mathf.Clamp01((plug - 0.5f) * 2f);
             ragged *= 1f + 0.8f * petalAmount - 0.8f * plugAmount;
+            // A shattered shell's pieces tear the edge unevenly and crack the face around it.
+            if (impact.Shattered && smooth)
+            {
+                ragged = Mathf.Max(ragged, 0.35f + 0.2f * Mathf.Clamp01(impact.PlateBrittleness));
+                grooveDepth *= 1.8f;
+            }
             float edgeShift = through ? impact.Caliber * (0.05f * plugAmount - 0.06f * petalAmount) : 0f;   // plug: a hole of the full caliber; petals: smaller (they fold in)
             for (int y = y0; y < y1; y++)
             {
@@ -95,8 +131,11 @@ namespace ArmorFragments
                     int i = Mathf.Min((int)gx, n - 2), j = Mathf.Min((int)gy, n - 2);
                     float fx = gx - i, fy = gy - j;
                     int idx = y * cpu.Width + x;
-                    faceIn.Height[idx] += Sample(sim.Front, n, i, j, fx, fy);
-                    faceOut.Height[idx] += Sample(sim.Back, n, i, j, fx, fy);
+                    // The simulated patch is a square with a fixed border: its heights fade out in a circle inside it, so no square edge shows.
+                    float out01 = Mathf.Sqrt((u - impact.U) * (u - impact.U) + (v - impact.V) * (v - impact.V)) / half;
+                    float fade = 1f - Mathf.SmoothStep(0f, 1f, (out01 - FadeFrom) / (1f - FadeFrom));
+                    if (showIn) faceIn.Height[idx] += fade * Sample(sim.Front, n, i, j, fx, fy);
+                    if (showOut) faceOut.Height[idx] += fade * Sample(sim.Back, n, i, j, fx, fy);
                     bool hole;
                     if (smooth)
                     {
@@ -111,18 +150,18 @@ namespace ArmorFragments
                             if (cpu.PaintMode && d >= 0f && d < rimWidth)
                             {
                                 byte rim = (byte)Mathf.RoundToInt(255f * (1f - d / rimWidth));
-                                if (rim > faceIn.Bare[idx]) faceIn.Bare[idx] = rim;
-                                if (rim > faceOut.Bare[idx]) faceOut.Bare[idx] = rim;
                                 byte shine = (byte)(rim * 0.9f);   // the rim is rubbed bright where the shell cut through
-                                if (shine > faceIn.Shine[idx]) faceIn.Shine[idx] = shine;
-                                if (shine > faceOut.Shine[idx]) faceOut.Shine[idx] = shine;
+                                if (showIn && rim > faceIn.Bare[idx]) faceIn.Bare[idx] = rim;
+                                if (showOut && rim > faceOut.Bare[idx]) faceOut.Bare[idx] = rim;
+                                if (showIn && shine > faceIn.Shine[idx]) faceIn.Shine[idx] = shine;
+                                if (showOut && shine > faceOut.Shine[idx]) faceOut.Shine[idx] = shine;
                             }
                             float value = Mathf.Clamp(128f + d / pixel * 128f, 0f, 255f);
                             if (value < 255f)
                             {
                                 byte b = (byte)value;
-                                if (b < faceIn.Mask[idx]) faceIn.Mask[idx] = b;
-                                if (b < faceOut.Mask[idx]) faceOut.Mask[idx] = b;
+                                if (showIn && b < faceIn.Mask[idx]) faceIn.Mask[idx] = b;
+                                if (showOut && b < faceOut.Mask[idx]) faceOut.Mask[idx] = b;
                             }
                             hole = value < 128f;
                         }
@@ -130,19 +169,19 @@ namespace ArmorFragments
                     else
                     {
                         hole = SampleHole(sim.Hole, n, i, j, fx, fy) < 0.5f;
-                        if (hole) { faceIn.Mask[idx] = 0; faceOut.Mask[idx] = 0; }
+                        if (hole) { if (showIn) faceIn.Mask[idx] = 0; if (showOut) faceOut.Mask[idx] = 0; }
                     }
                     if (hole) anyHole = true;
                     else if (grooves)
                     {
-                        faceIn.Height[idx] -= grooveDepth * Sample(sim.CrackFront, n, i, j, fx, fy);
-                        faceOut.Height[idx] -= grooveDepth * Sample(sim.CrackBack, n, i, j, fx, fy);
+                        if (showIn) faceIn.Height[idx] -= fade * grooveDepth * Sample(sim.CrackFront, n, i, j, fx, fy);
+                        if (showOut) faceOut.Height[idx] -= fade * grooveDepth * Sample(sim.CrackBack, n, i, j, fx, fy);
                     }
                 }
             }
-            PlateStamps.Dirty(faceIn, x0, y0, x1, y1, anyHole);
-            PlateStamps.Dirty(faceOut, x0, y0, x1, y1, anyHole);
-            if (through && anyHole) ShapeExit(cpu, faceIn, faceOut, impact, sim, petalAmount, plugAmount);
+            if (showIn) PlateStamps.Dirty(faceIn, x0, y0, x1, y1, anyHole);
+            if (showOut) PlateStamps.Dirty(faceOut, x0, y0, x1, y1, anyHole);
+            if (through && anyHole && showOut && !impact.Hollow) ShapeExit(cpu, faceIn, faceOut, impact, sim, petalAmount, plugAmount);
             PlateStamps.AddOblique(cpu, impact);   // a very slanted shell skids: a groove along its way, whatever the simulation made
             PlateStamps.AddFlex(cpu, impact);
             PlateStamps.LimitDepth(cpu, impact.Thickness, impact.Caliber);
