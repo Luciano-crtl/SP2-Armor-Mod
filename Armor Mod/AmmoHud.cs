@@ -125,7 +125,7 @@ namespace ArmorFragments
                 };
                 if (pill.Name != null) pill.Name.Text = entry.Name;
                 widget.Clicked += OnClicked;
-                if (widget.transform != null) widget.transform.SetAsFirstSibling();   // under the game's other menus
+                if (widget.transform != null) TurretAim.SendBehind(widget.transform);   // under the game's other menus
                 pills.Add(pill);
             }
             parent = mainUi;
@@ -165,7 +165,7 @@ namespace ArmorFragments
             foreach (Pill pill in pills)
             {
                 Transform t = pill.Root != null ? pill.Root.transform : null;
-                if (t != null && t.GetSiblingIndex() != 0) t.SetAsFirstSibling();
+                if (t != null && t.GetSiblingIndex() != TurretAim.BehindIndex(t)) TurretAim.SendBehind(t);
             }
         }
 

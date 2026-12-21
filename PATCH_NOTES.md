@@ -1,3 +1,13 @@
+# Fixes for the game's December update
+
+0.14.0.1
+
+- Fixed: mouse aim's turrets did not move after the game's latest update (the rotators stayed still while the aim said it was turning, or "calibrating" never ended). The game now works out a rotator's target itself at the start of each physics step, so the aim sets the rotator's input instead.
+- Mouse aim, through the sight: the view looks along the barrel, the crosshair with the range marks is where the barrel points and the circle is where the mouse aims (a turret that can't depress shows the horizon in the crosshair and the aim below it). In the orbit view the dot shows where the barrel really points.
+- "Gun as gun sight" view: the camera sits exactly on the barrel (no easing or ground push like the third-person view), the crosshair is fixed in the middle of the screen so it does not tremble, and the scope's shadow is part of the game's UI, under its widgets (ammo bars, compass, buttons) instead of over them. The ammo bars no longer flicker over the shadow.
+- A gun with a camera part of its own (Gun Sight): the mod draws no crosshair, range marks, magnification or shadow, only the aim's circle.
+- Removed the unused "SightFollowsMouse" setting.
+
 # Shell rework
 
 0.14.0 (by Jakniphe)

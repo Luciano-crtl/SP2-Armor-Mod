@@ -134,7 +134,7 @@ namespace ArmorFragments
                 Widget layout = mainUi.Context.CreateWidget(BlockXml(i, group), mainUi, mainUi.Stylesheet);
                 if (layout == null) continue;
                 blocks.Add(layout);
-                layout.transform.SetAsFirstSibling();   // under the game's other menus
+                TurretAim.SendBehind(layout.transform);   // under the game's other menus
                 Pill pill = new Pill
                 {
                     Fill = layout.FindWidget<ImageWidget>(IdPrefix + "fill-" + i),
@@ -232,7 +232,7 @@ namespace ArmorFragments
             foreach (Widget block in blocks)
             {
                 Transform t = block != null ? block.transform : null;
-                if (t != null && t.GetSiblingIndex() != 0) t.SetAsFirstSibling();
+                if (t != null && t.GetSiblingIndex() != TurretAim.BehindIndex(t)) TurretAim.SendBehind(t);
             }
         }
 

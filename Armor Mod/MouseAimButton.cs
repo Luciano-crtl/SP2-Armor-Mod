@@ -62,7 +62,7 @@ namespace ArmorFragments
                     fill.Image.fillAmount = state;
                 }
                 Transform t = button.transform;
-                if (t != null && t.GetSiblingIndex() != 0) t.SetAsFirstSibling();   // under the game's other menus
+                if (t != null && t.GetSiblingIndex() != TurretAim.BehindIndex(t)) TurretAim.SendBehind(t);   // under the game's other menus
             }
             catch (Exception e)
             {
@@ -97,7 +97,7 @@ namespace ArmorFragments
                          "</Button>";
             button = mainUi.Context.CreateWidget(XElement.Parse(xml), mainUi, mainUi.Stylesheet);
             if (button == null) return;
-            button.transform.SetAsFirstSibling();
+            TurretAim.SendBehind(button.transform);
             button.Clicked += w => TurretAim.ToggleByHand();
             fill = button.FindWidget<ImageWidget>(Id + "-fill");
             // The mouse is a plain Unity image of its own on the button (a widget's image takes its sprite from the stylesheet again).

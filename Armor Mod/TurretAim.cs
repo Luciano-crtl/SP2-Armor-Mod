@@ -236,6 +236,7 @@ namespace ArmorFragments
             public bool LineBlocked;        // the barrel points at a part of its own vehicle (checked a few times a second for the flight-screen bars)
             public bool Pinned;             // a rotator of this turret is held at its limit (it can't reach what it is asked to: it does not push the hull, so it is not counted in the share)
             public float Lag;          // how long the barrel takes to follow its rotators (s), the slowest of them; 0 = not measured
+            public float BarrelReach = -1f;   // how far along the barrel the first thing is (m), for the dot that shows where it points; -1 = not measured yet
 
             // Swinging (each turret has its own): the error changing side over and over cuts this turret's gain.
             public float PreviousTheta;   // the last signed gap (degrees) of the rotator with the biggest one
@@ -516,6 +517,11 @@ namespace ArmorFragments
         private static AccessTools.FieldRef<JointRotatorScript, float> speedRef;   // the rotator's top speed (degrees a second); null = not readable
         private static AccessTools.FieldRef<JointRotatorScript, bool> freeSpinRef, floppyRef;
         private static AccessTools.FieldRef<JointRotatorScript, Vector3> perpendicularRef, connectedPerpendicularRef;
+        // The rotator's input (InputControllerScript.Value, a property with a private setter). Since the game's December 2026 update
+        // JointRotatorScript.OnFixedUpdate sets _targetAngle = controller.Value x Range itself, at its start, so a target written to _targetAngle
+        // before it is overwritten at once and the rotator never moves. The aim writes the value the controller would have to give instead.
+        private static AccessTools.FieldRef<JointRotatorScript, InputControllerScript> controllerRef;
+        private static AccessTools.FieldRef<InputControllerScript, float> controllerValueRef;
         private static bool guardRefsOk;
         private static readonly Dictionary<JointRotatorScript, Turret> turretOf = new Dictionary<JointRotatorScript, Turret>();
         private static AccessTools.FieldRef<InteractiveCameraController, Vector2> rotationRef;
@@ -541,6 +547,17 @@ namespace ArmorFragments
                 floppyRef = AccessTools.FieldRefAccess<JointRotatorScript, bool>("_floppyJoint");
                 try { speedRef = AccessTools.FieldRefAccess<JointRotatorScript, float>("_speed"); }
                 catch (Exception) { speedRef = null; }   // only DirectControl needs it (it falls back to the data's speed)
+                try
+                {
+                    controllerRef = AccessTools.FieldRefAccess<JointRotatorScript, InputControllerScript>("_controller");
+                    controllerValueRef = AccessTools.FieldRefAccess<InputControllerScript, float>("<Value>k__BackingField");
+                }
+                catch (Exception e)
+                {
+                    controllerRef = null;
+                    controllerValueRef = null;
+                    ArmorFragmentsPlugin.Log.LogWarning("Turret aim: a rotator's input can't be set, only the older way of aiming works (" + e.Message + ")");
+                }
                 try
                 {
                     // For the obstacle guard (where the part really is). If the game changes these, only the guard is lost.
@@ -650,6 +667,20 @@ namespace ArmorFragments
             if (swap == null || instance == null) return;
             orbitTargetRef(instance) = swap.Target;
             orbitCenterRef(instance) = swap.Center;
+        }
+
+        // A barrel sight is the orbit camera, which eases its rotation and its distance (the third-person view's lag), pushes itself above the
+        // ground and looks at a point, so it was never exactly on the barrel. At the end of each of its updates the camera is put on the muzzle,
+        // looking along the barrel with the barrel's own "up" (a sight fixed to the gun), so the crosshair, the scope's shadow and the view are one.
+        internal static void PoseBarrelCamera(OrbitCameraController instance)
+        {
+            if (!Active || !sight || !barrelSight || instance == null || instance != controller || !Live(sightGun)) return;
+            Transform camera = instance.CameraTransform;
+            if (camera == null) return;
+            Transform barrel = sightGun.Cannon.transform;
+            Vector3 forward = barrel.forward.normalized;
+            camera.position = sightGun.Cannon.TipPosition + forward * 0.3f;
+            camera.rotation = Quaternion.LookRotation(forward, barrel.up);
         }
 
         // An earlier copy of the plugin (before the pivot was swapped only for the duration of a call) replaced the orbit camera's target for
@@ -2010,9 +2041,11 @@ namespace ArmorFragments
                 // aims from its muzzle at what that line meets, so the gun's circle lands exactly on the fixed sight in the middle of the view
                 // (a line parallel to the view, drawn from the muzzle, would miss it by the distance between the sight and the gun).
                 // The gun then catches up at its own speed, and each gun's ring shows where it really points.
-                bool lookAims = !barrelSight && !followBroken && sightScript != null;
-                // On the barrel: the mouse turns the line of sight too (in World of Tanks style the gun is raised above it for the drop).
-                bool barrelLook = barrelSight;
+                // The view looks exactly along the gun's barrel (FollowSight turns the camera part's own look-around onto it, so the crosshair, the
+                // scope's shadow and the camera are one; a turret that can't depress shows the horizon) and the mouse turns the aim, which the circle
+                // shows. SightFollowsMouse = false.
+                bool lookAims = SightFollowsMouse && !barrelSight && !followBroken && sightScript != null;
+                bool barrelLook = barrelSight && SightFollowsMouse;
                 if (mouse != null && !free && !decoupled)
                 {
                     Vector2 delta = mouse.delta.ReadValue();
@@ -2031,7 +2064,7 @@ namespace ArmorFragments
                     else desired = sightLook;
                 }
                 else if (barrelLook) desired = sightLook;
-                else if (barrelSight) sightLook = desired;
+                else if (Live(sightGun)) sightLook = sightGun.Cannon.transform.forward.normalized;   // the view looks down the barrel (the camera part, or the orbit camera at the muzzle)
                 haveDesired = true;
                 if (!decoupled && !returning) FollowSight(cam);
                 float rawDistance = Mathf.Max(5f, (AimPoint(muzzle, desired) - muzzle).magnitude);
@@ -2094,6 +2127,11 @@ namespace ArmorFragments
         // first-person view works differently than assumed), this is switched off for the session and the view stays on the gun.
         private static bool followBroken;
         private static float followBadSince = -1f;
+        private static Vector3 followLastLook = Vector3.forward;
+        // Decided with the user (2026-12-21): through the sight the view looks along the barrel (the crosshair with the range marks is where the
+        // barrel points) and the circle is the mouse's aim, which the turret is turning toward. The older way (the view follows the mouse, the circle
+        // is the gun) is kept behind this switch.
+        private static readonly bool SightFollowsMouse = false;
 
         private static void FollowSight(Camera cam)
         {
@@ -2115,8 +2153,12 @@ namespace ArmorFragments
             rotationRef(sightController) = new Vector2(Mathf.Clamp(pitch, -89f, 89f), yaw);
 
             // The check: the view should end up close to the wanted direction (it eases there, so give it time).
+            // (Only while the line of sight is steady: a barrel turning fast is followed with a lag that is no sign of a view that can't follow.)
             float off = Vector3.Angle(cam.transform.forward, sightLook);
-            if (off > 4f)
+            bool steady = Vector3.Angle(sightLook, followLastLook) < 0.3f;
+            followLastLook = sightLook;
+            if (!steady) followBadSince = -1f;
+            else if (off > 4f)
             {
                 if (followBadSince < 0f) followBadSince = Time.unscaledTime;
                 else if (Time.unscaledTime - followBadSince > 1.5f)
@@ -2476,8 +2518,21 @@ namespace ArmorFragments
             {
                 Turret owner;
                 if (guardRefsOk && turretOf.TryGetValue(script, out owner)) target = GuardRotator(owner, target, Time.fixedDeltaTime);
-                targetRef(script) = target;
+                targetRef(script) = target;   // enough while the game only reads it (before its December 2026 update)
+                PushThroughController(script, target);
             }
+        }
+
+        // The game computes the rotator's target from its input at the start of its physics step, so the input is given the value that
+        // makes it come out as `target`. The controller's own step (earlier, priority -100) recomputes the value every step, so nothing stays
+        // changed once the aim is off. A damaged rotator keeps its old target (the game does not read the input then).
+        private static void PushThroughController(JointRotatorScript script, float target)
+        {
+            if (controllerRef == null || controllerValueRef == null) return;
+            InputControllerScript controller = controllerRef(script);
+            JointRotatorData data = script.JointRotator;
+            if (controller == null || data == null || data.Range < 0.0001f) return;
+            controllerValueRef(controller) = target / data.Range;
         }
 
         // ---- Obstacle guard ---------------------------------------------------------------------------------------------------------
@@ -4021,6 +4076,133 @@ namespace ArmorFragments
             hudRoot = null;
             ringRect = markerRect = null;
             ringImage = markerImage = null;
+            if (scopeRoot != null) UnityEngine.Object.Destroy(scopeRoot);
+            scopeRoot = null;
+            scopePieces = null;
+            scopeInUi = false;
+        }
+
+        // ---- The shadow round a barrel sight, in the game's own UI ---------------------------------------------------------
+        //
+        // The black round the scope: a picture of a circle with a clear middle and four black bars round it, made as the first child of the flight
+        // screen's "main-ui" so the game's own widgets (compass, buttons) are drawn over it (OnGUI draws over everything, so the shadow made there
+        // covered them). It sits in the middle of the screen, where the crosshair is: the barrel sight's camera is put exactly on the barrel, so the
+        // view, the crosshair and the shadow are one thing and cannot drift apart. A gun with a camera part of its own (a Gun Sight) gets no shadow
+        // from the mod: the vehicle's own view has its own.
+
+        private static GameObject scopeRoot;
+        private static RectTransform[] scopePieces;
+        private static Texture2D scopeTexture;
+        private static int scopeWidth, scopeHeight;
+        private static float nextScopeOrder;
+        private static bool scopeInUi, scopeFailed;
+        private const float ScopeRadiusOfHeight = 0.47f;
+
+        // The mod's own flight-screen widgets (ammo bars, the aim button, the group bars) sit under the game's menus but over the scope's shadow, which is
+        // always the very first of "main-ui"'s children. They used to each put themselves first, which was a fight with the shadow (a bar went
+        // behind it for half a second at a time: the flicker): they go through here and stay right after it.
+        internal static int BehindIndex(Transform widget)
+        {
+            return scopeRoot != null && widget != null && scopeRoot.transform.parent == widget.parent ? 1 : 0;
+        }
+
+        internal static void SendBehind(Transform widget)
+        {
+            if (widget != null) widget.SetSiblingIndex(BehindIndex(widget));
+        }
+
+        private static bool EnsureScopeMask()
+        {
+            if (scopeRoot != null) return true;
+            if (scopeFailed) return false;
+            try
+            {
+                FlightSceneScript scene = FlightSceneScript.Instance;
+                Assets.Scripts.Flight.UI.FlightUIScript ui = scene != null ? scene.FlightUI : null;
+                Jundroo.Juicy.Widgets.Widget root = ui != null ? ui.RootWidget : null;
+                Jundroo.Juicy.Widgets.Widget mainUi = root != null ? root.FindWidget("main-ui") : null;
+                if (mainUi == null || mainUi.transform == null) return false;   // not there yet: tried again next frame
+
+                if (scopeTexture == null) scopeTexture = MakeTexture(1024, r => Edge(0.9f, 1f, r));   // clear in the middle, black from the rim out
+                scopeRoot = new GameObject("ArmorFragments scope shadow", typeof(RectTransform));
+                scopeRoot.transform.SetParent(mainUi.transform, false);
+                scopeRoot.AddComponent<LayoutElement>().ignoreLayout = true;
+                scopeRoot.transform.SetAsFirstSibling();
+                scopePieces = new RectTransform[5];
+                for (int i = 0; i < scopePieces.Length; i++)
+                {
+                    GameObject go = new GameObject(i == 0 ? "scope" : "bar " + i, typeof(RectTransform));
+                    go.transform.SetParent(scopeRoot.transform, false);
+                    RawImage image = go.AddComponent<RawImage>();
+                    image.raycastTarget = false;
+                    image.texture = i == 0 ? (Texture)scopeTexture : Texture2D.whiteTexture;
+                    image.color = Color.black;   // the picture is white with an alpha: tinted black
+                    RectTransform rect = go.GetComponent<RectTransform>();
+                    rect.anchorMin = rect.anchorMax = Vector2.zero;
+                    rect.pivot = Vector2.zero;
+                    scopePieces[i] = rect;
+                }
+                scopeWidth = scopeHeight = 0;
+                return true;
+            }
+            catch (Exception e)
+            {
+                scopeFailed = true;
+                if (scopeRoot != null) UnityEngine.Object.Destroy(scopeRoot);
+                scopeRoot = null;
+                ArmorFragmentsPlugin.Log.LogWarning("Turret aim: the scope's shadow can't be made in the game's UI, it is drawn over everything instead (" + e.Message + ")");
+                return false;
+            }
+        }
+
+        // A piece's corners in screen pixels (y up), set through the canvas so any canvas scale works.
+        private static void PlaceScopePiece(int index, Canvas canvas, float minX, float minY, float maxX, float maxY)
+        {
+            RectTransform rect = scopePieces[index];
+            RectTransform canvasRect = canvas.transform as RectTransform;
+            Camera uiCamera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            Vector3 world;
+            RectTransformUtility.ScreenPointToWorldPointInRectangle(canvasRect, new Vector2(minX, minY), uiCamera, out world);
+            rect.position = world;
+            float unit = Mathf.Max(rect.lossyScale.x, 1e-4f);   // pixels in one local unit
+            rect.sizeDelta = new Vector2((maxX - minX) / unit, (maxY - minY) / unit);
+        }
+
+        private static void LayoutScopeMask()
+        {
+            Canvas canvas = scopeRoot.GetComponentInParent<Canvas>();
+            if (canvas == null) return;
+            canvas = canvas.rootCanvas;
+            float w = Screen.width, h = Screen.height, cx = w * 0.5f, cy = h * 0.5f;
+            float radius = h * ScopeRadiusOfHeight, big = Mathf.Max(w, h) * 3f;
+            PlaceScopePiece(0, canvas, cx - radius, cy - radius, cx + radius, cy + radius);
+            // The four bars round it (a pixel of overlap each, so no seam shows).
+            PlaceScopePiece(1, canvas, cx - radius - big, cy - big, cx - radius + 1f, cy + big);
+            PlaceScopePiece(2, canvas, cx + radius - 1f, cy - big, cx + radius + big, cy + big);
+            PlaceScopePiece(3, canvas, cx - radius, cy + radius - 1f, cx + radius, cy + radius + big);
+            PlaceScopePiece(4, canvas, cx - radius, cy - radius - big, cx + radius, cy - radius + 1f);
+            scopeWidth = Screen.width;
+            scopeHeight = Screen.height;
+        }
+
+        private static void ShowScopeMask(bool show)
+        {
+            if (!show)
+            {
+                if (scopeRoot != null && scopeRoot.activeSelf) scopeRoot.SetActive(false);
+                scopeInUi = false;
+                return;
+            }
+            if (!EnsureScopeMask()) { scopeInUi = false; return; }
+            if (!scopeRoot.activeSelf) scopeRoot.SetActive(true);
+            if (scopeWidth != Screen.width || scopeHeight != Screen.height) LayoutScopeMask();
+            // Under the game's other widgets: one made later sits above the earlier ones among its siblings, so it is kept first.
+            if (Time.unscaledTime >= nextScopeOrder)
+            {
+                nextScopeOrder = Time.unscaledTime + 0.5f;
+                if (scopeRoot.transform.GetSiblingIndex() != 0) scopeRoot.transform.SetAsFirstSibling();
+            }
+            scopeInUi = true;
         }
 
         // ---- The reticle ---------------------------------------------------------------------------------------------
@@ -4061,7 +4243,15 @@ namespace ArmorFragments
             float now = Time.time;
             float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0f, 0.1f);
 
-            if (haveDesired)
+            ShowScopeMask(sight && barrelSight && !freeLook && !PauseManager.Paused && !MenuWantsPointer());
+
+            if (haveDesired && sight && barrelSight && Live(sightGun))
+            {
+                // The camera is exactly on the barrel, so where the aim is on the screen is worked out from the barrel's own frame: it moves
+                // with the view (a projection through the camera's last position would be a frame behind the barrel it follows).
+                hudRingShown = BarrelScreenPoint(muzzle + desired * aimDistance, out hudRingAt);
+            }
+            else if (haveDesired)
             {
                 Vector3 ring = cam.WorldToScreenPoint(WotStyle && wotRanging ? wotReticlePoint : muzzle + desired * aimDistance);   // World of Tanks: the reticle is on the line of sight, the gun above it
                 hudRingShown = ring.z > 0f;
@@ -4076,14 +4266,23 @@ namespace ArmorFragments
             if (!WotStyle)
             {
                 wtMarkers.Clear();
-                if (haveDesired)   // also in the sight: each gun's ring, catching up with the crosshair
+                if (haveDesired && !sight)   // the sight shows the barrel as its crosshair and the aim as its circle (DrawWarThunder)
                 {
-                    Vector3 aimPoint = muzzle + desired * aimDistance;
+                    // Each gun's dot: where its barrel really points, the first thing along it (the ground, a target) or far out when there is
+                    // nothing, so a turret that can't depress shows its dot on the horizon, away from the aim's ring. The distance is measured a few
+                    // guns a frame (a ship has many) and kept along the barrel, so the dot follows it as the turret turns.
+                    int count = 0;
+                    foreach (Gun gun in guns) if (InActiveGroup(gun) && Live(gun)) count++;
+                    int stride = Mathf.Max(1, (count + 5) / 6);
+                    int index = 0;
                     foreach (Gun gun in guns)
                     {
                         if (!InActiveGroup(gun) || !Live(gun)) continue;
                         Vector3 tip = gun.Cannon.TipPosition;
-                        Vector3 marker = cam.WorldToScreenPoint(tip + gun.Cannon.transform.forward.normalized * Mathf.Max((aimPoint - tip).magnitude, 1f));
+                        Vector3 forward = gun.Cannon.transform.forward.normalized;
+                        if (gun.BarrelReach < 0f || (Time.frameCount + index++) % stride == 0)
+                            gun.BarrelReach = (AimPoint(tip, forward) - tip).magnitude;
+                        Vector3 marker = cam.WorldToScreenPoint(tip + forward * Mathf.Max(gun.BarrelReach, 1f));
                         if (marker.z > 0f) wtMarkers.Add(new Vector2(marker.x, marker.y));
                     }
                 }
@@ -4384,16 +4583,55 @@ namespace ArmorFragments
         private static Vector2 rangeCenter;   // the sight's line of view, far out (screen pixels, y up)
         private static bool rangeShown;
 
+        // The barrel sight's view is the barrel's own frame (see PoseBarrelCamera): the screen point (pixels, y up) of a world point as that camera
+        // sees it, with the camera's field of view. False when the point is behind it.
+        private static bool BarrelScreenPoint(Vector3 world, out Vector2 point)
+        {
+            point = Vector2.zero;
+            Camera cam = CameraManagerScript.Instance != null ? CameraManagerScript.Instance.MainCamera : null;
+            if (cam == null || !Live(sightGun)) return false;
+            Transform barrel = sightGun.Cannon.transform;
+            Vector3 forward = barrel.forward.normalized;
+            Vector3 up = barrel.up;
+            Vector3 right = Vector3.Cross(up, forward).normalized;
+            up = Vector3.Cross(forward, right);
+            Vector3 eye = sightGun.Cannon.TipPosition + forward * 0.3f;
+            Vector3 to = world - eye;
+            float depth = Vector3.Dot(to, forward);
+            if (depth <= 0.01f) return false;
+            float focal = Screen.height * 0.5f / Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);   // pixels from the eye to the screen
+            point = new Vector2(Screen.width * 0.5f + Vector3.Dot(to, right) / depth * focal, Screen.height * 0.5f + Vector3.Dot(to, up) / depth * focal);
+            return true;
+        }
+
         private static void UpdateRangeMarks(Camera cam)
         {
             rangeMarks.Clear();
             rangeShown = false;
             if (!sight || hudFreeLook) return;
+            // A gun with a camera part of its own: the vehicle's view is shown as it is, no crosshair or marks from the mod (only the aim's circle).
+            if (!barrelSight) return;
             Gun gun = RangingGunOf(sightGun);
             if (!Live(gun) || gun.RangeDrop == null) return;
+            if (barrelSight)
+            {
+                // The crosshair is the middle of the screen, the range marks below it by the drop's angle: nothing here depends on where the
+                // camera was a frame ago, so the crosshair does not tremble against the view.
+                float focal = Screen.height * 0.5f / Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+                rangeCenter = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
+                rangeShown = true;
+                for (int i = 0; i < RangeSteps.Length; i++)
+                {
+                    float drop = gun.RangeDrop[i];
+                    if (drop < 0f) break;
+                    if (drop >= 80f) continue;
+                    rangeMarks.Add(new RangeMark { At = new Vector2(rangeCenter.x, rangeCenter.y - Mathf.Tan(drop * Mathf.Deg2Rad) * focal), Meters = RangeSteps[i] });
+                }
+                return;
+            }
             // On the sight's own line of view (the middle of the scope): the guns aim at what it meets, so a mark put on the target, the shell lands there.
             Vector3 tip = cam.transform.position;
-            Vector3 bore = cam.transform.forward.normalized;
+            Vector3 bore = gun.Cannon.transform.forward.normalized;   // the barrel's line (the view is on the gun, so this is the middle of the scope)
             Vector3 right = Vector3.Cross(Vector3.up, bore);
             if (right.sqrMagnitude < 1e-4f) return;   // pointing straight up or down
             right.Normalize();
@@ -4468,8 +4706,9 @@ namespace ArmorFragments
         }
 
         // ---- War Thunder style: Luciano's crosshair ---------------------------------------------------------------
-        // A thin ring where you aim and a small dot where each gun's barrel points (at the aim's distance; not through the sight, where the
-        // camera is on the gun). Not in a color of their own: they invert what is behind them, like the crosshair of Minecraft.
+        // In the orbit view: a thin ring where you aim and a small dot where each gun's barrel really points (the first thing along it, else far out).
+        // Through the sight (the camera is on the gun): the crosshair is the barrel, the ring is where you aim. Not in a color of their own: they
+        // invert what is behind them, like the crosshair of Minecraft.
 
         private static Material invertMaterial;
         private static bool invertTried;
@@ -4553,9 +4792,18 @@ namespace ArmorFragments
                 GL.Begin(GL.TRIANGLES);
                 if (hudSightView)
                 {
-                    // Through the sight: a ring for each gun where its barrel points, catching up with the scope's crosshair (a gun that can't turn
-                    // that far, or is still turning, stays off it).
-                    foreach (Vector2 marker in wtMarkers) InvertRing(marker.x, flip ? marker.y : height - marker.y, 22f, 0.9f);
+                    // Through the sight: the crosshair in the middle is where the barrel points; the ring is the mouse's aim, which the turret is
+                    // turning toward (a turret that can't depress leaves it below the crosshair). Off the scope it sits on the scope's edge, on the
+                    // side where the aim is.
+                    if (hudRingShown && !hudFreeLook)
+                    {
+                        float cx = Screen.width * 0.5f, cy = height * 0.5f;
+                        float x = hudRingAt.x, y = flip ? hudRingAt.y : height - hudRingAt.y;
+                        float edge = height * 0.47f * 0.92f;
+                        float dx = x - cx, dy = y - cy, away = Mathf.Sqrt(dx * dx + dy * dy);
+                        if (away > edge) { x = cx + dx / away * edge; y = cy + dy / away * edge; }
+                        InvertRing(x, y, 22f, 0.9f);
+                    }
                 }
                 else
                 {
@@ -4630,10 +4878,15 @@ namespace ArmorFragments
             {
                 if (hudSightView && !hudFreeLook)
                 {
-                    DrawScopeMask(Screen.width, Screen.height);
-                    // The magnification, under the right side of the crosshair.
-                    float ms = Mathf.Max(Screen.height / 1080f, 0.6f);
-                    Label(Screen.width * 0.5f + 70f * ms, Screen.height * 0.5f + 24f * ms, SightMagnifications[Mathf.Clamp(sightZoom, 0, SightMagnifications.Length - 1)].ToString("0") + "x", Mathf.RoundToInt(18f * ms), Ink, TextAnchor.MiddleCenter);
+                    // The shadow is the game's UI (ShowScopeMask), under its widgets; only if that could not be made is it drawn here, over them.
+                    // A gun with a camera part of its own gets none from the mod.
+                    if (barrelSight && !scopeInUi) DrawScopeMask(Screen.width, Screen.height);
+                    // The magnification, under the right side of the crosshair (the barrel sight's; a camera part's view has none of the mod's marks).
+                    if (barrelSight)
+                    {
+                        float ms = Mathf.Max(Screen.height / 1080f, 0.6f);
+                        Label(Screen.width * 0.5f + 70f * ms, Screen.height * 0.5f + 24f * ms, SightMagnifications[Mathf.Clamp(sightZoom, 0, SightMagnifications.Length - 1)].ToString("0") + "x", Mathf.RoundToInt(18f * ms), Ink, TextAnchor.MiddleCenter);
+                    }
                 }
                 DrawRangeSight(Screen.height, ArmorFragmentsPlugin.TurretCrosshairFlipY.Value);
                 DrawWarThunder(Screen.height, ArmorFragmentsPlugin.TurretCrosshairFlipY.Value);
@@ -4738,6 +4991,7 @@ namespace ArmorFragments
         private static Exception Finalizer(Exception __exception, OrbitCameraController __instance, TurretAim.PivotSwap __state)
         {
             TurretAim.SwapPivotOut(__instance, __state);
+            if (__exception == null) TurretAim.PoseBarrelCamera(__instance);
             return __exception;
         }
     }
