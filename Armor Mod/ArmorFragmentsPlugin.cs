@@ -202,7 +202,7 @@ namespace ArmorFragments
         internal static ConfigEntry<float> TurretDerivative;
         internal static ConfigEntry<bool> TurretFireOnTarget, TurretLineOfFire, TurretShareHull;
         internal static ConfigEntry<float> TurretShareStrength, TurretErrorFilter;
-        internal static ConfigEntry<bool> TurretDirect, TurretAutoReach, TurretFreeCursor, TurretAutoStart, TurretSightFollowsMouse;
+        internal static ConfigEntry<bool> TurretDirect, TurretAutoReach, TurretFreeCursor, TurretAutoStart;
         internal static ConfigEntry<float> TurretFreeCursorZone, TurretFreeCursorFollow, TurretFreeCursorSensitivity, TurretFreeCursorRecenter;
         internal static ConfigEntry<float> TurretDirectRamp, TurretDirectDeadband, TurretDirectGain, TurretDirectBrake;
         internal static ConfigEntry<bool> TurretGroupsHudEnabled;
@@ -229,7 +229,7 @@ namespace ArmorFragments
         internal static ConfigEntry<float> CrewSwitchSeconds;
 
         // Shown in the log and the panel, to tell which build the game is really running.
-        public const string Version = "0.14.0";
+        public const string Version = "0.14.0.1";
 
         private float attachMenuAt = -1f;
 
@@ -495,9 +495,6 @@ namespace ArmorFragments
                     new AcceptableValueRange<float>(0f, 1.5f)));
             TurretAutoStart = Config.Bind("TurretAim", "AutoStart", true,
                 "Mouse aim switches on by itself when you spawn a vehicle that has cannons marked Mouse aim. The mouse button at the bottom right of the flight screen (or the aim key) switches it off and on.");
-            TurretSightFollowsMouse = Config.Bind("TurretAim", "SightFollowsMouse", true,
-                "Through the sight camera the view turns with the mouse (the fixed crosshair is where you aim) and the gun circle shows where the gun really points, catching up as the turret turns. " +
-                "Off = the view stays locked to the gun and the aim point moves over it.");
             TurretFreeCursor = Config.Bind("TurretAim", "FreeCursorWarThunder", true,
                 "In the orbit view the ring is a cursor the mouse moves over the screen, instead of being fixed at the middle: the turrets aim where the ring is. The camera does not follow " +
                 "at once: it starts turning once the ring is some way off the middle (FreeCursorZonePercent) and follows more and more as the ring goes further, so there is no hard edge, and the ring " +
